@@ -1,0 +1,14 @@
+[Unit]
+Description=Perler Chibi FastAPI Service
+After=network.target
+
+[Service]
+User=www-data
+WorkingDirectory=/opt/perler-chibi-app/backend
+EnvironmentFile=/opt/perler-chibi-app/backend/.env
+ExecStart=/opt/perler-chibi-app/backend/.venv/bin/uvicorn app:app --host 127.0.0.1 --port 8000 --workers 2
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,39 @@
+# 环境变量与敏感密钥
+.env
+**/.env
+*.local
+
+# SQLite 数据库与导出卡密
+*.db
+*.db-wal
+*.db-shm
+xianyu_cards_*.txt
+
+# Python 虚拟环境与缓存
+.venv/
+**/__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Node 依赖与构建产物
+node_modules/
+**/node_modules/
+dist/
+**/dist/
+generated/
+**/generated/
+
+# 系统与编辑器临时文件
+.DS_Store
+Thumbs.db
+
+# 压测与 E2E 本地临时输出及缓存图
+tests/benchmark_outputs/
+tests/screenshots/
+tests/real_orders/
+tests/benchmark_report*.html
+tests/benchmark_report*.png
+tests/benchmark_summary.json
+
+# 闲鱼营销套图本地合成产物（可由 scripts/build_xianyu_showcase.py 重新生成）
+xianyu_showcase/

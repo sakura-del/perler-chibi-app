@@ -1,0 +1,1193 @@
+﻿import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { imageElementToBeads, loadImageFromSrc } from './imageToBeads';
+import {
+  brandLabels,
+  getBrandOptionLabel,
+  getBrandPalette,
+  mappedCode,
+} from './palette';
+import { createProject, withCells } from './project';
+import type { BeadProject, BrandId, SceneMode } from './types';
+import { summarizeUsage } from './usage';
+import { buildPrintableLongImage, type BeadStatItem } from './utils/buildPrintableLongImage';
+import { compressImageForUpload, loadAiImageCache, saveAiImageCache } from './utils/imageCache';
+import {
+  drawPatternToCanvas,
+  drawRealisticBeadsToCanvas,
+  renderPatternGridCanvas,
+  renderRealisticBeadsCanvas,
+} from './utils/patternCanvas';
+
+const CARD_STORAGE_KEY = 'pd_card_code';
+const LAST_AI_SCENE_KEY = 'pd_last_ai_scene';
+
+type BoardSize = 52 | 104 | 156 | 208;
+
+type BoardOption = {
+  size: BoardSize;
+  label: string;
+  desc: string;
+};
+
+type DifficultyOption = {
+  maxColors: 15 | 24 | 28 | 48;
+  label: string;
+  desc: string;
+};
+
+const BOARD_OPTIONS: BoardOption[] = [
+  { size: 52, label: '52×52', desc: '单板小挂件' },
+  { size: 104, label: '104×104', desc: '四拼标准人像' },
+  { size: 156, label: '156×156', desc: '九拼精细大图' },
+  { size: 208, label: '208×208', desc: '十六拼巨幅挂画' },
+];
+
+const DIFFICULTY_OPTIONS: DifficultyOption[] = [
+  { maxColors: 15, label: '新手省钱', desc: '≤15色' },
+  { maxColors: 24, label: '标准推荐', desc: '≤24色' },
+  { maxColors: 28, label: '韩系精修', desc: '≤28色' },
+  { maxColors: 48, label: '写实高还原', desc: '≤48色' },
+];
+
+// 国内五大主流拼豆品牌置顶，另保留国际扩展色卡
+const BRAND_ORDER: BrandId[] = ['MARD', 'COCO', 'MANMAN', 'PANPAN', 'MIXIAOWO', 'ARTKAL', 'HAMA'];
+const ZOOM_PRESETS = [100, 200, 300, 400];
+
+const DEMO_CASES = [
+  {
+    id: 'cat',
+    scene: 'chibi' as SceneMode,
+    title: '🐱 萌宠 Q版 7色极简',
+    sub: '二头身白底镂空 · 免卡密体验放大查色号与导出',
+    src: '/demos/demo-cat.png',
+    fileName: '实测案例-Q版橘猫.png',
+  },
+  {
+    id: 'realistic',
+    scene: 'realistic' as SceneMode,
+    title: '📷 1:1 真人写实挂画',
+    sub: '冷白皮柔光抖动 · 告别阴阳脸色斑',
+    src: '/demos/demo-realistic.jpg',
+    fileName: '实测案例-1比1真人写实.jpg',
+  },
+  {
+    id: 'korean',
+    scene: 'korean' as SceneMode,
+    title: '💑 韩系原比例漫改',
+    sub: '锁定原构图与互动pose · 不强改大头比例',
+    src: '/demos/demo-korean.png',
+    fileName: '实测案例-韩系原比例漫改.png',
+  },
+] as const;
+
+const SCENE_LABELS: Record<SceneMode, string> = {
+  realistic: '1:1 真人写实像素画',
+  anime: '1:1 动漫/表情包直转',
+  korean: 'AI 1:1 韩系原比例漫改',
+  chibi: 'AI 萌系 Q版大头挂件',
+};
+
+function maskCardCode(code: string): string {
+  const clean = code.trim().toUpperCase();
+  if (clean.length <= 6) return clean;
+  const dashIdx = clean.indexOf('-');
+  const prefix = clean.slice(0, dashIdx > 0 ? dashIdx + 1 : 4);
+  return `${prefix}****`;
+}
+
+export default function App() {
+  // 卡密状态
+  const [cardInput, setCardInput] = useState('');
+  const [boundCard, setBoundCard] = useState<string | null>(() => {
+    try {
+      return localStorage.getItem(CARD_STORAGE_KEY);
+    } catch {
+      return null;
+    }
+  });
+  const [creditsLeft, setCreditsLeft] = useState<number | null>(null);
+  const [cardChecking, setCardChecking] = useState(false);
+  const [statusMsg, setStatusMsg] = useState<{ type: 'info' | 'error' | 'success'; text: string } | null>(null);
+
+  // 原图与 AI 缓存底图状态
+  const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const [activeDemoLabel, setActiveDemoLabel] = useState<string | null>(null);
+  const [sourceMeta, setSourceMeta] = useState<{ width: number; height: number } | null>(null);
+  const [originalPreviewUrl, setOriginalPreviewUrl] = useState<string | null>(null);
+  const [cachedAiDataUrl, setCachedAiDataUrl] = useState<string | null>(null);
+  const [sceneMode, setSceneMode] = useState<SceneMode>('anime');
+  const [aiLoadingScene, setAiLoadingScene] = useState<'korean' | 'chibi' | null>(null);
+  const [previewView, setPreviewView] = useState<'chart' | 'realistic'>('realistic');
+  const [activeImageEl, setActiveImageEl] = useState<HTMLImageElement | null>(null);
+  const isAiLoading = aiLoadingScene !== null;
+
+  // 默认参数：104×104 四拼标准人像 + 标准推荐 ≤24色 + 自动镂空省豆 + MARD 基础实色 221色
+  const [boardSize, setBoardSize] = useState<BoardSize>(104);
+  const [brand, setBrand] = useState<BrandId>('MARD');
+  const [maxColors, setMaxColors] = useState<15 | 24 | 28 | 48>(24);
+  const [removeBackground, setRemoveBackground] = useState<boolean>(true);
+  const [enableDithering, setEnableDithering] = useState<boolean>(true);
+  const [includeSpecialBeads, setIncludeSpecialBeads] = useState<boolean>(false);
+  const [zoomScale, setZoomScale] = useState<number>(100);
+
+  // 图纸项目与长图导出弹窗
+  const [project, setProject] = useState<BeadProject>(() => createProject(104, 104, '拼豆定制图纸', 'MARD'));
+  const [longImageUrl, setLongImageUrl] = useState<string | null>(null);
+  const [isExporting, setIsExporting] = useState(false);
+
+  const previewCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const cardInputRef = useRef<HTMLInputElement | null>(null);
+  // 记录用户在未选图时点击的场景意图，选图完成后自动续接执行
+  const pendingSceneRef = useRef<SceneMode | null>(null);
+
+  // 初始化：静默刷新卡密剩余额度 + 从 IndexedDB 恢复上次 AI 底图
+  useEffect(() => {
+    let cancelled = false;
+
+    async function bootstrap() {
+      const cached = await loadAiImageCache();
+      if (!cancelled && cached) {
+        setCachedAiDataUrl(cached);
+      }
+
+      const savedCode = (() => {
+        try {
+          return localStorage.getItem(CARD_STORAGE_KEY);
+        } catch {
+          return null;
+        }
+      })();
+      if (savedCode) {
+        try {
+          const resp = await fetch(`/api/card/${encodeURIComponent(savedCode)}`);
+          if (resp.ok) {
+            const data = (await resp.json()) as { code: string; credits_left: number };
+            if (!cancelled) {
+              setBoundCard(data.code);
+              setCreditsLeft(data.credits_left);
+            }
+          } else if (resp.status === 404 && !cancelled) {
+            try {
+              localStorage.removeItem(CARD_STORAGE_KEY);
+            } catch {
+              // 忽略存储异常
+            }
+            setBoundCard(null);
+            setCreditsLeft(null);
+          }
+        } catch {
+          // 离线或短暂网络抖动时保留本地卡密展示
+        }
+      }
+    }
+
+    void bootstrap();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // 释放本地 ObjectURL，避免手机 WebView 内存泄漏
+  useEffect(() => {
+    return () => {
+      if (originalPreviewUrl && originalPreviewUrl.startsWith('blob:')) {
+        URL.revokeObjectURL(originalPreviewUrl);
+      }
+    };
+  }, [originalPreviewUrl]);
+
+  // 当底图或本地参数变化时，纯本地实时重算像素图纸（零网络请求）
+  useEffect(() => {
+    if (!activeImageEl) return;
+    const activePalette = getBrandPalette(brand, { includeSpecialBeads });
+    const isRealistic = sceneMode === 'realistic';
+    const result = imageElementToBeads(activeImageEl, {
+      width: boardSize,
+      maxColors,
+      palette: activePalette,
+      backgroundMode: removeBackground ? 'remove-white' : 'keep',
+      backgroundColor: [255, 255, 255],
+      tolerance: 26,
+      removeBackgroundDeltaE: 14,
+      minIslandSize: 15,
+      speckleReduction: sceneMode === 'chibi' ? 2 : 1,
+      generationStyle: isRealistic ? 'realistic' : 'cartoon',
+      sceneMode,
+      preserveDarkLines: !isRealistic,
+      mergeDeltaEThreshold: sceneMode === 'korean' ? 4.2 : undefined,
+      portraitEnhance: isRealistic,
+      enableDithering: isRealistic && enableDithering,
+      ditherStrength: 0.22,
+      autoBustCrop: isRealistic,
+    });
+
+    const baseProject = createProject(result.width, result.height, SCENE_LABELS[sceneMode], brand);
+    const updated = withCells(baseProject, result.cells, result.width, result.height);
+    setProject(updated);
+  }, [
+    activeImageEl,
+    boardSize,
+    brand,
+    maxColors,
+    sceneMode,
+    removeBackground,
+    enableDithering,
+    includeSpecialBeads,
+  ]);
+
+  const usageRows = useMemo(() => summarizeUsage(project), [project]);
+  const totalBeads = useMemo(() => usageRows.reduce((sum, row) => sum + row.count, 0), [usageRows]);
+  const hasPattern = totalBeads > 0;
+
+  // 暴露只读全量统计与网格结构供自动化多场景压测看板精确校验（无 UI 影响）
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const colorMeta: Record<string, { hex: string; lab: [number, number, number]; code: string }> = {};
+    for (const r of usageRows) {
+      colorMeta[r.color.id] = {
+        hex: r.color.hex,
+        lab: r.color.lab,
+        code: mappedCode(r.color, brand),
+      };
+    }
+    (window as unknown as Record<string, unknown>).__PERLER_BENCH_STATS__ = {
+      width: project.width,
+      height: project.height,
+      totalBeads,
+      colorsUsed: usageRows.length,
+      sceneMode,
+      boardSize,
+      maxColors,
+      cells: project.cells,
+      colorMeta,
+      rows: usageRows.map((r) => ({
+        code: mappedCode(r.color, brand),
+        hex: r.color.hex,
+        count: r.count,
+        labL: r.color.lab[0],
+      })),
+    };
+  }, [project.width, project.height, project.cells, totalBeads, usageRows, brand, sceneMode, boardSize, maxColors]);
+  // 防白嫖锁定：上传自己照片且未激活有效卡密时，允许预览拟真成品，但锁定高清色号网格与长图导出；
+  // 静态演示案例和已激活卡密用户（即使 AI 额度为 0）均可完整查看并导出本地图纸。
+  const isChartLocked = Boolean(selectedFile) && !boundCard;
+
+  // 绘制高清预览区 Canvas（支持「拟真圆豆成品」与「施工色号网格」实时切换）
+  useEffect(() => {
+    const canvas = previewCanvasRef.current;
+    if (!canvas || !hasPattern) return;
+    if (previewView === 'realistic') {
+      const transparentBg =
+        typeof window !== 'undefined' &&
+        new URLSearchParams(window.location.search).get('showcaseTransparent') === '1';
+      drawRealisticBeadsToCanvas(canvas, project, {
+        showPegboard: !transparentBg,
+        transparentBg,
+      });
+    } else {
+      drawPatternToCanvas(canvas, project, {
+        showColorCodes: true,
+        showCoordinates: true,
+        showGuideLines: true,
+      });
+    }
+  }, [project, hasPattern, previewView]);
+
+  function openFilePicker(intent: SceneMode | null = null) {
+    pendingSceneRef.current = intent;
+    if (fileInputRef.current) {
+      fileInputRef.current.value = '';
+      fileInputRef.current.click();
+    }
+  }
+
+  async function handleActivateCard(e: React.FormEvent) {
+    e.preventDefault();
+    const clean = cardInput.trim().toUpperCase();
+    if (!clean) {
+      setStatusMsg({ type: 'error', text: '请输入闲鱼自动发货的卡密（如 PD8-XXXX-XXXX）' });
+      return;
+    }
+
+    setCardChecking(true);
+    setStatusMsg(null);
+    try {
+      const resp = await fetch(`/api/card/${encodeURIComponent(clean)}`);
+      const payload = (await resp.json()) as {
+        code?: string;
+        credits_left?: number;
+        detail?: string;
+      };
+      if (!resp.ok) {
+        setStatusMsg({ type: 'error', text: payload.detail || '卡密无效，请核对后重试' });
+        return;
+      }
+      const verifiedCode = payload.code || clean;
+      try {
+        localStorage.setItem(CARD_STORAGE_KEY, verifiedCode);
+      } catch {
+        // 隐私模式降级
+      }
+      setBoundCard(verifiedCode);
+      setCreditsLeft(payload.credits_left ?? 0);
+      setCardInput('');
+      setStatusMsg({
+        type: 'success',
+        text: `卡密激活成功，当前剩余 ${payload.credits_left ?? 0} 次 AI 精修`,
+      });
+    } catch {
+      setStatusMsg({ type: 'error', text: '网络异常，暂时无法校验卡密，请稍后重试' });
+    } finally {
+      setCardChecking(false);
+    }
+  }
+
+  function handleChangeCard() {
+    try {
+      localStorage.removeItem(CARD_STORAGE_KEY);
+    } catch {
+      // 忽略异常
+    }
+    setBoundCard(null);
+    setCreditsLeft(null);
+    setStatusMsg(null);
+  }
+
+  function focusCardActivation(message: string) {
+    setStatusMsg({ type: 'error', text: message });
+    cardInputRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    cardInputRef.current?.focus();
+  }
+
+  async function runAiRedraw(
+    fileToSend: File,
+    cardCodeToUse: string,
+    targetScene: 'korean' | 'chibi',
+  ) {
+    if (isAiLoading) return;
+    const styleToSend = targetScene === 'korean' ? 'portrait' : 'chibi';
+    setAiLoadingScene(targetScene);
+    setStatusMsg({
+      type: 'info',
+      text: `正在绘制${SCENE_LABELS[targetScene]}底图，预计需 10~25 秒，请勿关闭页面...`,
+    });
+
+    try {
+      const compressedBlob = await compressImageForUpload(fileToSend, 1024);
+      const formData = new FormData();
+      formData.append('card_code', cardCodeToUse);
+      formData.append('style', styleToSend);
+      formData.append('target_size', String(boardSize));
+      formData.append('file', compressedBlob, 'upload.jpg');
+
+      const resp = await fetch('/api/chibi-redraw', {
+        method: 'POST',
+        body: formData,
+      });
+      const payload = (await resp.json()) as {
+        credits_left?: number;
+        image_base64?: string;
+        detail?: string;
+      };
+
+      if (!resp.ok || !payload.image_base64) {
+        if (resp.status === 402) {
+          setCreditsLeft(0);
+        }
+        setStatusMsg({
+          type: 'error',
+          text: payload.detail || 'AI 生成失败，本次未扣除卡密次数，请重试',
+        });
+        return;
+      }
+
+      if (typeof payload.credits_left === 'number') {
+        setCreditsLeft(payload.credits_left);
+      }
+
+      await saveAiImageCache(payload.image_base64);
+      setCachedAiDataUrl(payload.image_base64);
+      try {
+        localStorage.setItem(LAST_AI_SCENE_KEY, targetScene);
+      } catch {
+        // 隐私模式降级
+      }
+
+      const aiImg = await loadImageFromSrc(payload.image_base64);
+      setSceneMode(targetScene);
+      setBoardSize(104);
+      setRemoveBackground(true);
+      setMaxColors(targetScene === 'korean' ? 28 : 24);
+      setEnableDithering(false);
+      setActiveImageEl(aiImg);
+      setPreviewView('chart');
+      setStatusMsg({
+        type: 'success',
+        text: `${SCENE_LABELS[targetScene]}底图已生成！现在切换尺寸、品牌和色数均在本地免费实时重算`,
+      });
+    } catch {
+      setStatusMsg({
+        type: 'error',
+        text: '网络请求超时或连接失败，请检查网络后重试',
+      });
+    } finally {
+      setAiLoadingScene(null);
+    }
+  }
+
+  function applyLocalScenePreset(targetScene: 'realistic' | 'anime') {
+    setSceneMode(targetScene);
+    if (targetScene === 'realistic') {
+      setBoardSize(156);
+      setRemoveBackground(true);
+      setMaxColors(48);
+      setEnableDithering(true);
+    } else {
+      setRemoveBackground(true);
+      setMaxColors(24);
+      setEnableDithering(false);
+    }
+  }
+
+  async function handleFileChange(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    const pendingIntent = pendingSceneRef.current;
+    pendingSceneRef.current = null;
+    if (!file) return;
+
+    setStatusMsg(null);
+    const objectUrl = URL.createObjectURL(file);
+    try {
+      const img = await loadImageFromSrc(objectUrl);
+      if (originalPreviewUrl && originalPreviewUrl.startsWith('blob:')) {
+        URL.revokeObjectURL(originalPreviewUrl);
+      }
+      setSelectedFile(file);
+      setActiveDemoLabel(null);
+      setSourceMeta({ width: img.naturalWidth, height: img.naturalHeight });
+      setOriginalPreviewUrl(objectUrl);
+
+      // 选图后立即渲染免费本地预览；若未激活卡密，先默认展示拟真圆豆成品验货
+      if (!boundCard) {
+        setPreviewView('realistic');
+      } else {
+        setPreviewView('chart');
+      }
+
+      if (pendingIntent === 'realistic') {
+        applyLocalScenePreset('realistic');
+        setActiveImageEl(img);
+      } else if (pendingIntent === 'anime') {
+        applyLocalScenePreset('anime');
+        setActiveImageEl(img);
+      } else if (pendingIntent === 'korean' || pendingIntent === 'chibi') {
+        applyLocalScenePreset('anime');
+        setActiveImageEl(img);
+        if (!boundCard) {
+          focusCardActivation(
+            `已先为您生成拟真圆豆成品预览；若需「${SCENE_LABELS[pendingIntent]}」，请先在顶部输入并激活闲鱼卡密`,
+          );
+        } else if (creditsLeft !== null && creditsLeft <= 0) {
+          setStatusMsg({
+            type: 'error',
+            text: '当前卡密 AI 次数已用完（但本地 1:1 写实与动漫直转仍可无限次免费导出）',
+          });
+        } else {
+          await runAiRedraw(file, boundCard, pendingIntent);
+        }
+      } else {
+        const nextLocalScene = sceneMode === 'realistic' ? 'realistic' : 'anime';
+        applyLocalScenePreset(nextLocalScene);
+        setActiveImageEl(img);
+      }
+    } catch {
+      URL.revokeObjectURL(objectUrl);
+      setStatusMsg({ type: 'error', text: '无法读取这张图片，请更换 JPG 或 PNG 格式照片重试' });
+    }
+  }
+
+  async function handleLoadDemoCase(demo: (typeof DEMO_CASES)[number]) {
+    if (isAiLoading) return;
+    setStatusMsg(null);
+    try {
+      const img = await loadImageFromSrc(demo.src);
+      if (originalPreviewUrl && originalPreviewUrl.startsWith('blob:')) {
+        URL.revokeObjectURL(originalPreviewUrl);
+      }
+      setSelectedFile(null);
+      setActiveDemoLabel(demo.fileName);
+      setSourceMeta({ width: img.naturalWidth, height: img.naturalHeight });
+      setOriginalPreviewUrl(demo.src);
+
+      if (demo.scene === 'realistic') {
+        applyLocalScenePreset('realistic');
+      } else {
+        setSceneMode(demo.scene);
+        setBoardSize(104);
+        setRemoveBackground(true);
+        setMaxColors(demo.scene === 'korean' ? 28 : 24);
+        setEnableDithering(false);
+      }
+      setActiveImageEl(img);
+      setPreviewView('chart');
+      setStatusMsg({
+        type: 'info',
+        text: `已载入「${demo.title}」：支持切换拟真成品、放大 400% 查色号与导出长图，免卡密完整体验`,
+      });
+    } catch {
+      setStatusMsg({ type: 'error', text: '实测案例加载失败，请刷新重试' });
+    }
+  }
+
+  async function handleSelectScene(targetScene: SceneMode) {
+    if (isAiLoading) return;
+    setStatusMsg(null);
+
+    if (targetScene === 'realistic' || targetScene === 'anime') {
+      if (!originalPreviewUrl) {
+        openFilePicker(targetScene);
+        return;
+      }
+      try {
+        const img = await loadImageFromSrc(originalPreviewUrl);
+        applyLocalScenePreset(targetScene);
+        setActiveImageEl(img);
+        if (selectedFile && !boundCard) {
+          setPreviewView('realistic');
+        }
+      } catch {
+        setStatusMsg({ type: 'error', text: '原图加载失败，请重新选择图片' });
+      }
+      return;
+    }
+
+    // AI 场景（韩系漫改 / 萌系 Q版）：若用户还未上传自己照片，先触发选图
+    if (!selectedFile) {
+      openFilePicker(targetScene);
+      return;
+    }
+    if (!boundCard) {
+      focusCardActivation(`请先在顶部输入并激活闲鱼卡密，再使用「${SCENE_LABELS[targetScene]}」`);
+      return;
+    }
+    if (creditsLeft !== null && creditsLeft <= 0) {
+      setStatusMsg({
+        type: 'error',
+        text: '当前卡密的 AI 精修次数已用完（提示：本地 1:1 真人写实与动漫直转仍可无限次导出）',
+      });
+      return;
+    }
+    await runAiRedraw(selectedFile, boundCard, targetScene);
+  }
+
+  async function handleUseCachedAi() {
+    if (!cachedAiDataUrl || isAiLoading) return;
+    setStatusMsg(null);
+    try {
+      const img = await loadImageFromSrc(cachedAiDataUrl);
+      const savedScene = (() => {
+        try {
+          return localStorage.getItem(LAST_AI_SCENE_KEY);
+        } catch {
+          return null;
+        }
+      })();
+      const restoredScene: 'korean' | 'chibi' = savedScene === 'korean' ? 'korean' : 'chibi';
+      setSceneMode(restoredScene);
+      setBoardSize(104);
+      setRemoveBackground(true);
+      setMaxColors(restoredScene === 'korean' ? 28 : 24);
+      setEnableDithering(false);
+      setActiveImageEl(img);
+      setStatusMsg({ type: 'info', text: '已免费载入上次 AI 底图，可自由切换尺寸与色卡' });
+    } catch {
+      setStatusMsg({ type: 'error', text: '缓存底图加载失败，请重新上传生成' });
+    }
+  }
+
+  function handleGenerateLongImage() {
+    if (!hasPattern || isExporting) return;
+    if (isChartLocked) {
+      focusCardActivation(
+        '请先在顶部输入并激活闲鱼卡密，即可解锁清晰色号网格与无限次导出（含 1:1 写实与动漫直转）',
+      );
+      return;
+    }
+    setIsExporting(true);
+    try {
+      const hiResGridCanvas = renderPatternGridCanvas(project, {
+        showColorCodes: true,
+        showCoordinates: true,
+        showGuideLines: true,
+      });
+      const realisticThumbCanvas = renderRealisticBeadsCanvas(project, {
+        cellSize: 10,
+        showPegboard: false,
+        padding: 10,
+      });
+      const stats: BeadStatItem[] = usageRows.map((row) => ({
+        code: mappedCode(row.color, brand),
+        hex: row.color.hex,
+        count: row.count,
+      }));
+      const dataUrl = buildPrintableLongImage(
+        hiResGridCanvas,
+        stats,
+        {
+          brand: brandLabels[brand],
+          gridSizeLabel: `${project.width}×${project.height}`,
+        },
+        realisticThumbCanvas,
+      );
+      setLongImageUrl(dataUrl);
+    } catch {
+      setStatusMsg({ type: 'error', text: '长图生成失败，请稍微缩小板子尺寸重试' });
+    } finally {
+      setIsExporting(false);
+    }
+  }
+
+  function handleDesktopDownload() {
+    if (!longImageUrl) return;
+    const link = document.createElement('a');
+    link.href = longImageUrl;
+    link.download = `拼豆施工图纸_${brandLabels[brand]}_${project.width}x${project.height}.png`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+  }
+
+  return (
+    <div className="mobile-shell">
+      {/* 1. 吸顶工坊品牌与卡密状态栏 */}
+      <header className="sticky-card-bar">
+        <div className="brand-title-row">
+          <div className="brand-identity">
+            <span className="brand-peg-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="20" height="20">
+                <rect x="3" y="5" width="4" height="4" rx="1" fill="#E85D3F" />
+                <rect x="8" y="3" width="4" height="4" rx="1" fill="#F29B38" />
+                <rect x="13" y="3" width="4" height="4" rx="1" fill="#F29B38" />
+                <rect x="18" y="5" width="4" height="4" rx="1" fill="#E85D3F" />
+                <rect x="3" y="10" width="4" height="4" rx="1" fill="#E85D3F" />
+                <rect x="8" y="8" width="4" height="4" rx="1" fill="#F8C868" />
+                <rect x="13" y="8" width="4" height="4" rx="1" fill="#E85D3F" />
+                <rect x="18" y="10" width="4" height="4" rx="1" fill="#E85D3F" />
+                <rect x="8" y="13" width="4" height="4" rx="1" fill="#E85D3F" />
+                <rect x="13" y="13" width="4" height="4" rx="1" fill="#E85D3F" />
+                <rect x="10.5" y="17.5" width="4" height="4" rx="1" fill="#C94124" />
+              </svg>
+            </span>
+            <div>
+              <h1 className="brand-logo">拼豆小铺 · 全画风图纸工坊</h1>
+              <p className="brand-tagline">1:1写实挂画 · 韩系漫改 · 萌系Q版 · 五大色卡免安装</p>
+            </div>
+          </div>
+          <span className="brand-sub">免注册</span>
+        </div>
+
+        {boundCard ? (
+          <div className="card-bound-row" data-testid="card-bound-bar">
+            <div className="card-bound-info">
+              <span className="card-code-pill">卡密 {maskCardCode(boundCard)}</span>
+              <span className="card-dot" aria-hidden="true">·</span>
+              <span className="card-credits-text" data-testid="credits-left">
+                剩余 AI 精修 <strong>{creditsLeft ?? '--'}</strong> 次
+              </span>
+            </div>
+            <button type="button" className="btn-ghost-sm" onClick={handleChangeCard}>
+              换卡
+            </button>
+          </div>
+        ) : (
+          <form className="card-form" onSubmit={handleActivateCard}>
+            <input
+              ref={cardInputRef}
+              type="text"
+              className="card-input"
+              placeholder="输入闲鱼自动发货卡密 (如 PD8-XXXX-XXXX)"
+              value={cardInput}
+              onChange={(e) => setCardInput(e.target.value)}
+              disabled={cardChecking}
+              aria-label="输入闲鱼卡密"
+            />
+            <button type="submit" className="btn-activate" disabled={cardChecking}>
+              {cardChecking ? '校验中...' : '激活'}
+            </button>
+          </form>
+        )}
+      </header>
+
+      <main className="wizard-content">
+        {statusMsg && (
+          <div
+            className={`status-banner status-${statusMsg.type} ${isAiLoading ? 'status-shimmer' : ''}`}
+            role="status"
+          >
+            {statusMsg.text}
+          </div>
+        )}
+
+        {/* 2. 上传与四大画风场景选择区 */}
+        <section className="panel-card">
+          <div className="section-header">
+            <div className="section-title-group">
+              <span className="step-num">01</span>
+              <h2>上传照片与选择画风</h2>
+            </div>
+            <span className="free-tag">拟真成品免费看</span>
+          </div>
+
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept="image/*"
+            className="hidden-file-input"
+            onChange={handleFileChange}
+            aria-label="上传照片"
+          />
+
+          {originalPreviewUrl && (selectedFile || activeDemoLabel) ? (
+            <div className="uploaded-photo-card" data-testid="uploaded-photo-card">
+              <img
+                src={originalPreviewUrl}
+                alt="当前原图缩略图"
+                className="thumb-preview-lg"
+                data-testid="original-thumb"
+              />
+              <div className="uploaded-photo-meta">
+                <div className="uploaded-file-name">
+                  {selectedFile ? selectedFile.name : activeDemoLabel}
+                </div>
+                <div className="uploaded-file-sub">
+                  {sourceMeta ? `${sourceMeta.width}×${sourceMeta.height} · ` : ''}
+                  {selectedFile ? SCENE_LABELS[sceneMode] : '免卡密预置实测案例'}
+                </div>
+              </div>
+              <button
+                type="button"
+                className="btn-replace-photo"
+                onClick={() => openFilePicker(null)}
+                disabled={isAiLoading}
+              >
+                {selectedFile ? '更换照片' : '上传我的照片'}
+              </button>
+            </div>
+          ) : (
+            <button
+              type="button"
+              className="btn-upload-hero"
+              onClick={() => openFilePicker(null)}
+              disabled={isAiLoading}
+            >
+              <span className="upload-hero-icon" aria-hidden="true">📷</span>
+              <span className="upload-hero-title">点击上传人物 / 情侣 / 宠物 / 动漫图</span>
+              <span className="upload-hero-sub">选图即刻免费生成拟真圆豆效果图，满意再激活导出色号</span>
+            </button>
+          )}
+
+          {!selectedFile && (
+            <div className="demo-cases-wrap" data-testid="demo-cases-bar">
+              <div className="demo-cases-title">
+                {activeDemoLabel ? '切换其他免卡密实测案例继续体验：' : '暂未选图？点击下方实测案例免卡密完整体验：'}
+              </div>
+              <div className="demo-cases-list">
+                {DEMO_CASES.map((demo) => {
+                  const isDemoActive = activeDemoLabel === demo.fileName;
+                  return (
+                    <button
+                      key={demo.id}
+                      type="button"
+                      data-testid={`demo-case-${demo.id}`}
+                      className={`demo-case-card ${isDemoActive ? 'active' : ''}`}
+                      onClick={() => handleLoadDemoCase(demo)}
+                      disabled={isAiLoading}
+                    >
+                      <img src={demo.src} alt={demo.title} className="demo-case-thumb" />
+                      <div className="demo-case-meta">
+                        <strong>{demo.title}</strong>
+                        <span>{demo.sub}</span>
+                      </div>
+                      <span className="demo-case-action">{isDemoActive ? '体验中' : '免费体验'}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          <div className="scene-grid-2" data-testid="scene-selector-grid">
+            <button
+              type="button"
+              data-testid="scene-realistic"
+              className={`scene-card ${sceneMode === 'realistic' && activeImageEl ? 'active' : ''}`}
+              onClick={() => handleSelectScene('realistic')}
+              disabled={isAiLoading}
+            >
+              <div className="scene-card-top">
+                <span className="scene-title">📷 1:1写实</span>
+                <span className="scene-badge local">无限转</span>
+              </div>
+              <span className="scene-sub">冷白皮柔光抖动 · 告别色斑</span>
+            </button>
+
+            <button
+              type="button"
+              data-testid="scene-anime"
+              className={`scene-card ${sceneMode === 'anime' && activeImageEl ? 'active' : ''}`}
+              onClick={() => handleSelectScene('anime')}
+              disabled={isAiLoading}
+            >
+              <div className="scene-card-top">
+                <span className="scene-title">🎨 动漫直转</span>
+                <span className="scene-badge local">无限转</span>
+              </div>
+              <span className="scene-sub">表情包1:1锐利 + 镂空省豆</span>
+            </button>
+
+            <button
+              type="button"
+              data-testid="scene-korean"
+              className={`scene-card scene-ai ${sceneMode === 'korean' ? 'active' : ''} ${aiLoadingScene === 'korean' ? 'loading' : ''}`}
+              onClick={() => handleSelectScene('korean')}
+              disabled={isAiLoading}
+            >
+              <div className="scene-card-top">
+                <span className="scene-title">
+                  {aiLoadingScene === 'korean' && <span className="btn-spinner" aria-hidden="true" />}
+                  {aiLoadingScene === 'korean' ? 'AI 漫改中' : '💑 韩系漫改'}
+                </span>
+                <span className="scene-badge ai">-1次</span>
+              </div>
+              <span className="scene-sub">
+                {aiLoadingScene === 'korean' ? '预计需 10~25 秒，请勿关闭' : '1:1 锁构图与情侣互动姿势'}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              data-testid="scene-chibi"
+              className={`scene-card scene-ai ${sceneMode === 'chibi' ? 'active' : ''} ${aiLoadingScene === 'chibi' ? 'loading' : ''}`}
+              onClick={() => handleSelectScene('chibi')}
+              disabled={isAiLoading}
+            >
+              <div className="scene-card-top">
+                <span className="scene-title">
+                  {aiLoadingScene === 'chibi' && <span className="btn-spinner" aria-hidden="true" />}
+                  {aiLoadingScene === 'chibi' ? 'AI Q版中' : '✨ 萌系Q版'}
+                </span>
+                <span className="scene-badge ai">-1次</span>
+              </div>
+              <span className="scene-sub">
+                {aiLoadingScene === 'chibi' ? '预计需 10~25 秒，请勿关闭' : '二头身纯白底萌偶挂件'}
+              </span>
+            </button>
+          </div>
+
+          {cachedAiDataUrl && (
+            <button
+              type="button"
+              className="btn-cached-ai"
+              onClick={handleUseCachedAi}
+              disabled={isAiLoading}
+            >
+              ♻️ 使用上次 AI 底图（免费重算）
+            </button>
+          )}
+        </section>
+
+        {/* 3. 图纸画布预览区 */}
+        <section className="panel-card">
+          <div className="section-header">
+            <div className="section-title-group">
+              <span className="step-num">02</span>
+              <h2>图纸效果预览</h2>
+            </div>
+            {hasPattern && (
+              <span className="stat-badge" data-testid="pattern-stat-badge">
+                {project.width}×{project.height} · {usageRows.length}色 · {totalBeads}颗
+              </span>
+            )}
+          </div>
+
+          {hasPattern ? (
+            <>
+              <div className="preview-view-tabs" data-testid="preview-view-toggle">
+                <button
+                  type="button"
+                  data-testid="view-realistic-btn"
+                  className={`preview-view-tab ${previewView === 'realistic' ? 'active' : ''}`}
+                  onClick={() => setPreviewView('realistic')}
+                >
+                  ✨ 拟真圆豆成品
+                </button>
+                <button
+                  type="button"
+                  data-testid="view-chart-btn"
+                  className={`preview-view-tab ${previewView === 'chart' ? 'active' : ''}`}
+                  onClick={() => setPreviewView('chart')}
+                >
+                  🔢 施工色号网格{isChartLocked ? ' 🔒' : ''}
+                </button>
+              </div>
+
+              <div className="zoom-toolbar">
+                <div className="zoom-header-row">
+                  <span className="zoom-label">缩放 {zoomScale}%</span>
+                  <div className="zoom-pills">
+                    {ZOOM_PRESETS.map((val) => (
+                      <button
+                        key={val}
+                        type="button"
+                        data-testid={`zoom-preset-${val}`}
+                        className={`zoom-pill ${zoomScale === val ? 'active' : ''}`}
+                        onClick={() => setZoomScale(val)}
+                      >
+                        {val}%
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <input
+                  type="range"
+                  min={100}
+                  max={450}
+                  step={25}
+                  value={zoomScale}
+                  onChange={(e) => setZoomScale(Number(e.target.value))}
+                  className="zoom-slider"
+                  aria-label="画布缩放滑块"
+                />
+              </div>
+
+              <div className="canvas-stage">
+                <div className="canvas-viewport" data-testid="canvas-viewport">
+                  <canvas
+                    ref={previewCanvasRef}
+                    data-testid="pattern-preview-canvas"
+                    className={`pattern-canvas ${previewView === 'chart' && isChartLocked ? 'blurred' : ''}`}
+                    style={{ width: `${zoomScale}%`, height: 'auto' }}
+                  />
+                </div>
+                {previewView === 'chart' && isChartLocked && (
+                  <div className="card-lock-overlay" data-testid="card-lock-overlay">
+                    <div className="lock-card">
+                      <strong>🔒 激活闲鱼卡密解锁高清色号与无水印施工长图</strong>
+                      <p>激活后即可永久无限次导出本地 1:1 真人写实与动漫直转图纸</p>
+                      <button
+                        type="button"
+                        className="btn-lock-focus"
+                        onClick={() => focusCardActivation('请在顶部输入闲鱼卡密激活解锁清晰色号与长图导出')}
+                      >
+                        前往顶部输入卡密
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              <div className="mini-usage-strip" data-testid="mini-usage-strip">
+                {usageRows.slice(0, 12).map((row) => (
+                  <div key={row.color.id} className="mini-chip">
+                    <span className="mini-swatch" style={{ backgroundColor: row.color.hex }} />
+                    <span className="mini-code">
+                      {isChartLocked ? '**' : mappedCode(row.color, brand)}
+                    </span>
+                    <span className="mini-count">×{row.count}</span>
+                  </div>
+                ))}
+                {usageRows.length > 12 && (
+                  <span className="mini-more">共 {usageRows.length} 色，全量见长图清单</span>
+                )}
+              </div>
+            </>
+          ) : (
+            <div className="empty-canvas-box">
+              <p>选择照片或点击上方实测案例，立即生成拼豆图纸预览</p>
+              <p className="empty-sub">支持 1:1 真人写实、韩系漫改与 Q版大头，切换尺寸/品牌零扣次</p>
+            </div>
+          )}
+        </section>
+
+        {/* 4. 三项傻瓜参数栏 + 底部保存大按钮 */}
+        <section className="panel-card">
+          <div className="section-header">
+            <div className="section-title-group">
+              <span className="step-num">03</span>
+              <h2>本地免费微调参数</h2>
+            </div>
+            <span className="free-tag">0 扣次实时重算</span>
+          </div>
+
+          <div className="param-group">
+            <label className="param-label">板子尺寸</label>
+            <div className="option-grid-2">
+              {BOARD_OPTIONS.map((opt) => (
+                <button
+                  key={opt.size}
+                  type="button"
+                  data-testid={`board-size-${opt.size}`}
+                  className={`option-btn ${boardSize === opt.size ? 'active' : ''}`}
+                  onClick={() => setBoardSize(opt.size)}
+                >
+                  <strong>{opt.label}</strong>
+                  <span>{opt.desc}</span>
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="param-group">
+            <label className="param-label" htmlFor="brand-select">
+              色卡品牌（国内五大主流全量色卡）
+            </label>
+            <select
+              id="brand-select"
+              data-testid="brand-select"
+              className="brand-select"
+              value={brand}
+              onChange={(e) => setBrand(e.target.value as BrandId)}
+            >
+              {BRAND_ORDER.map((id) => (
+                <option key={id} value={id}>
+                  {getBrandOptionLabel(id, includeSpecialBeads)}
+                </option>
+              ))}
+            </select>
+
+            {brand === 'MARD' && (
+              <div className="sub-toggle-row" data-testid="mard-special-toggle">
+                <button
+                  type="button"
+                  data-testid="mard-basic-btn"
+                  className={`sub-toggle-btn ${!includeSpecialBeads ? 'active' : ''}`}
+                  onClick={() => setIncludeSpecialBeads(false)}
+                >
+                  基础实色 221色（默认·推荐）
+                </button>
+                <button
+                  type="button"
+                  data-testid="mard-all-btn"
+                  className={`sub-toggle-btn ${includeSpecialBeads ? 'active' : ''}`}
+                  onClick={() => setIncludeSpecialBeads(true)}
+                >
+                  全量 291色（含特殊豆）
+                </button>
+              </div>
+            )}
+          </div>
+
+          <div className="param-group">
+            <label className="param-label">控色难度</label>
+            <div className="option-grid-2">
+              {DIFFICULTY_OPTIONS.map((opt) => (
+                <button
+                  key={opt.maxColors}
+                  type="button"
+                  data-testid={`difficulty-${opt.maxColors}`}
+                  className={`option-btn ${maxColors === opt.maxColors ? 'active' : ''}`}
+                  onClick={() => setMaxColors(opt.maxColors)}
+                >
+                  <strong>{opt.label}</strong>
+                  <span>({opt.desc})</span>
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {sceneMode === 'realistic' && (
+            <div className="param-group">
+              <div className="switch-card">
+                <div className="switch-text">
+                  <div className="switch-title">细腻光影抖动（1:1 写实防色斑）</div>
+                  <div className="switch-desc">
+                    采用受控误差扩散过渡人脸明暗交界，消除生硬等高线色块
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={enableDithering}
+                  aria-label="细腻光影抖动"
+                  data-testid="toggle-dithering"
+                  className={`switch-pill ${enableDithering ? 'on' : ''}`}
+                  onClick={() => setEnableDithering((prev) => !prev)}
+                >
+                  <span className="switch-knob" />
+                </button>
+              </div>
+            </div>
+          )}
+
+          <div className="param-group">
+            <div className="switch-card">
+              <div className="switch-text">
+                <div className="switch-title">自动镂空背景（省豆模式）</div>
+                <div className="switch-desc">
+                  剔除四周连通白底/纯色背景，不渲染色号且不计入采购豆数
+                </div>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={removeBackground}
+                aria-label="自动镂空背景（省豆模式）"
+                data-testid="toggle-remove-bg"
+                className={`switch-pill ${removeBackground ? 'on' : ''}`}
+                onClick={() => setRemoveBackground((prev) => !prev)}
+              >
+                <span className="switch-knob" />
+              </button>
+            </div>
+          </div>
+        </section>
+
+        <div className="bottom-action-wrap">
+          <button
+            type="button"
+            data-testid="generate-long-image-btn"
+            className="btn-generate-long"
+            disabled={!hasPattern || isExporting || isAiLoading}
+            onClick={handleGenerateLongImage}
+          >
+            {isExporting
+              ? '正在合成高清长图...'
+              : isChartLocked
+                ? '🔒 激活卡密解锁导出高清施工图纸 + 清单'
+                : '📥 生成高清施工图纸 + 采购清单'}
+          </button>
+        </div>
+      </main>
+
+      {/* 全屏施工长图 Modal（支持微信/闲鱼 WebView 长按保存） */}
+      {longImageUrl && (
+        <div className="modal-overlay" role="dialog" aria-modal="true" data-testid="long-image-modal">
+          <div className="modal-tip-bar">
+            📱 手机用户请直接长按下方图片 → 保存到相册（双指放大可看清每格色号）
+          </div>
+          <div className="modal-scroll-body">
+            <img
+              src={longImageUrl}
+              alt="拼豆高清施工图纸与采购清单"
+              className="modal-long-img"
+              data-testid="long-image-result"
+            />
+          </div>
+          <div className="modal-footer">
+            <button type="button" className="btn-download-pc" onClick={handleDesktopDownload}>
+              下载 PNG 文件
+            </button>
+            <button
+              type="button"
+              className="btn-close-modal"
+              onClick={() => setLongImageUrl(null)}
+            >
+              返回修改
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
