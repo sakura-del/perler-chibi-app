@@ -71,37 +71,15 @@ export function imageElementToBeads(
   const sourceWidth = Math.max(1, image.naturalWidth || image.width);
   const sourceHeight = Math.max(1, image.naturalHeight || image.height);
   const targetLongest = Math.max(1, Math.round(options.width));
+  const isSmallTarget = targetLongest <= 64;
 
-  // 若开启自动胸像裁切（主要针对写实人像），在采样前裁掉胸部以下大面积废衣物与多余头顶留白
-  let cropX = 0;
-  let cropY = 0;
-  let cropW = sourceWidth;
-  let cropH = sourceHeight;
-  if (options.autoBustCrop) {
-    const bustRect = detectPortraitBustCropRect(image, sourceWidth, sourceHeight);
-    if (bustRect) {
-      cropX = bustRect.x;
-      cropY = bustRect.y;
-      cropW = bustRect.w;
-      cropH = bustRect.h;
-    }
-  }
-
-  let width: number;
-  let height: number;
-  if (cropW >= cropH) {
-    width = targetLongest;
-    height = Math.max(1, Math.round((cropH / cropW) * targetLongest));
-  } else {
-    height = targetLongest;
-    width = Math.max(1, Math.round((cropW / cropH) * targetLongest));
-  }
-
-  // 若开启真人写实预处理，将工作画布限制在 384px 内保证 5×5 双边滤波在移动端毫秒级完成
-  const maxWorkSide = options.portraitEnhance ? 384 : Math.max(cropW, cropH);
-  const workScale = Math.min(1, maxWorkSide / Math.max(cropW, cropH));
-  const workWidth = Math.max(1, Math.round(cropW * workScale));
-  const workHeight = Math.max(1, Math.round(cropH * workScale));
+  // 第一步：将完整原图绘制到工作画布（严禁先做全图白平衡混入背景色）
+  const maxWorkSide = options.portraitEnhance
+    ? 448
+    : Math.min(768, Math.max(sourceWidth, sourceHeight));
+  const workScale = Math.min(1, maxWorkSide / Math.max(sourceWidth, sourceHeight));
+  const workWidth = Math.max(1, Math.round(sourceWidth * workScale));
+  const workHeight = Math.max(1, Math.round(sourceHeight * workScale));
 
   const canvas = document.createElement('canvas');
   canvas.width = workWidth;
@@ -109,22 +87,452 @@ export function imageElementToBeads(
   const context = canvas.getContext('2d', { willReadFrequently: true });
   if (!context) throw new Error('Canvas 不可用');
   context.imageSmoothingEnabled = true;
-  context.drawImage(image, cropX, cropY, cropW, cropH, 0, 0, workWidth, workHeight);
-  const data = context.getImageData(0, 0, workWidth, workHeight).data;
+  context.drawImage(image, 0, 0, workWidth, workHeight);
+  const imageData = context.getImageData(0, 0, workWidth, workHeight);
+  const data = imageData.data;
 
-  if (options.portraitEnhance) {
-    preprocessPortraitForBeads(data, workWidth, workHeight);
+  // 检测输入是否已自带后端 /api/remove-bg 的语义透明通道
+  let hasSemanticAlpha = false;
+  for (let i = 3; i < data.length; i += 4) {
+    if (data[i] < 250) {
+      hasSemanticAlpha = true;
+      break;
+    }
   }
 
-  const result = quantizePixelsToBeads(data, workWidth, workHeight, width, height, options);
+  // 备份原始 RGB 供“极端纯白底被全部抠空”的兜底回退使用
+  const rawFallbackData =
+    options.backgroundMode === 'remove-white' ? new Uint8ClampedArray(data) : null;
+
+  // 第二步：先完成背景 alpha 归零，再做任何色彩预处理
+  if (options.backgroundMode === 'remove-white') {
+    if (hasSemanticAlpha) {
+      for (let i = 0; i < workWidth * workHeight; i += 1) {
+        const aIdx = i * 4 + 3;
+        data[aIdx] = data[aIdx] >= 128 ? 255 : 0;
+      }
+    } else {
+      const bgMask =
+        options.generationStyle === 'realistic'
+          ? computePortraitBackgroundMask(data, workWidth, workHeight)
+          : computeCornerFloodFillMask(
+              data,
+              workWidth,
+              workHeight,
+              options.removeBackgroundDeltaE ?? 14,
+            );
+      for (let i = 0; i < workWidth * workHeight; i += 1) {
+        if (bgMask[i] === 1) {
+          data[i * 4 + 3] = 0;
+        }
+      }
+    }
+  }
+
+  // 第三步：仅在背景 alpha 归零后对纯前景执行白平衡、双边平滑与轻锐化
+  if (options.portraitEnhance) {
+    preprocessPortraitForBeads(data, workWidth, workHeight, isSmallTarget);
+  }
+
+  // 第四步：紧贴前景包围盒裁切（可选底部字条截断 + 下半身纯色废豆收底）
+  let subData: Uint8ClampedArray = data;
+  let subW = workWidth;
+  let subH = workHeight;
+  const shouldTightCrop =
+    options.backgroundMode === 'remove-white' && options.tightCropToSubject !== false;
+
+  if (shouldTightCrop) {
+    const cropped = computeTightForegroundCrop(
+      data,
+      workWidth,
+      workHeight,
+      targetLongest,
+      options.sceneMode ?? (options.generationStyle === 'realistic' ? 'realistic' : 'anime'),
+      Boolean(options.stripBottomCaption),
+    );
+    if (cropped) {
+      subData = cropped.data;
+      subW = cropped.width;
+      subH = cropped.height;
+    }
+  } else if (options.autoBustCrop) {
+    const bustRect = detectPortraitBustCropRect(image, sourceWidth, sourceHeight);
+    if (bustRect) {
+      const bx0 = Math.max(0, Math.round(bustRect.x * workScale));
+      const by0 = Math.max(0, Math.round(bustRect.y * workScale));
+      const bw = Math.max(1, Math.min(workWidth - bx0, Math.round(bustRect.w * workScale)));
+      const bh = Math.max(1, Math.min(workHeight - by0, Math.round(bustRect.h * workScale)));
+      subData = sliceRgbaRegion(data, workWidth, workHeight, bx0, by0, bw, bh);
+      subW = bw;
+      subH = bh;
+    }
+  }
+
+  let width: number;
+  let height: number;
+  if (subW >= subH) {
+    width = targetLongest;
+    height = Math.max(1, Math.round((subH / subW) * targetLongest));
+  } else {
+    height = targetLongest;
+    width = Math.max(1, Math.round((subW / subH) * targetLongest));
+  }
+
+  const result = quantizePixelsToBeads(
+    subData,
+    subW,
+    subH,
+    width,
+    height,
+    options,
+    true,
+    hasSemanticAlpha,
+  );
   // 兜底：若极端纯白底图在去白底模式下被全部清空，自动切回保留背景重算一次
-  if (result.totalBeads === 0 && options.backgroundMode === 'remove-white') {
-    return quantizePixelsToBeads(data, workWidth, workHeight, width, height, {
-      ...options,
-      backgroundMode: 'keep',
-    });
+  if (result.totalBeads === 0 && options.backgroundMode === 'remove-white' && rawFallbackData) {
+    const fw = workWidth >= workHeight ? targetLongest : Math.max(1, Math.round((workWidth / workHeight) * targetLongest));
+    const fh = workHeight > workWidth ? targetLongest : Math.max(1, Math.round((workHeight / workWidth) * targetLongest));
+    return quantizePixelsToBeads(
+      rawFallbackData,
+      workWidth,
+      workHeight,
+      fw,
+      fh,
+      {
+        ...options,
+        backgroundMode: 'keep',
+      },
+      true,
+      false,
+    );
   }
   return result;
+}
+
+function sliceRgbaRegion(
+  src: Uint8ClampedArray,
+  srcW: number,
+  srcH: number,
+  rx: number,
+  ry: number,
+  rw: number,
+  rh: number,
+): Uint8ClampedArray {
+  const out = new Uint8ClampedArray(rw * rh * 4);
+  for (let y = 0; y < rh; y += 1) {
+    const sy = ry + y;
+    if (sy < 0 || sy >= srcH) continue;
+    for (let x = 0; x < rw; x += 1) {
+      const sx = rx + x;
+      if (sx < 0 || sx >= srcW) continue;
+      const si = (sy * srcW + sx) * 4;
+      const di = (y * rw + x) * 4;
+      out[di] = src[si];
+      out[di + 1] = src[si + 1];
+      out[di + 2] = src[si + 2];
+      out[di + 3] = src[si + 3];
+    }
+  }
+  return out;
+}
+
+/**
+ * 紧贴前景包围盒裁切 + 可选底部文字条截断 + 下半身纯色废豆收底（支持 1:1 方图）：
+ * - 对 chibi 或接近正方形的 korean 图，以 max(fgW, fgH) 对称扩为正方形并保留 ~1 格安全透明边，兼顾放大与 104×104 兼容；
+ * - 对贴底边半身像，定位人脸下沿后收紧底部废衣物并做柔和底角圆角收边。
+ */
+function computeTightForegroundCrop(
+  data: Uint8ClampedArray,
+  workW: number,
+  workH: number,
+  targetLongest: number,
+  sceneMode: string,
+  stripBottomCaption: boolean,
+): { data: Uint8ClampedArray; width: number; height: number } | null {
+  let fgMinX = workW;
+  let fgMaxX = -1;
+  let fgMinY = workH;
+  let fgMaxY = -1;
+  const rowCounts = new Int32Array(workH);
+  let fgTotal = 0;
+
+  for (let y = 0; y < workH; y += 1) {
+    let cnt = 0;
+    const rowOff = y * workW;
+    for (let x = 0; x < workW; x += 1) {
+      if (data[(rowOff + x) * 4 + 3] >= 128) {
+        cnt += 1;
+        fgTotal += 1;
+        if (x < fgMinX) fgMinX = x;
+        if (x > fgMaxX) fgMaxX = x;
+      }
+    }
+    rowCounts[y] = cnt;
+    if (cnt > 0) {
+      if (y < fgMinY) fgMinY = y;
+      fgMaxY = y;
+    }
+  }
+
+  if (fgTotal === 0 || fgMaxX < fgMinX || fgMaxY < fgMinY) return null;
+
+  // 1. 可选裁除底部与主角色有全空行隔离的扁平细碎文字条
+  if (stripBottomCaption) {
+    const fgH = fgMaxY - fgMinY + 1;
+    const scanTop = Math.min(fgMaxY, fgMinY + Math.floor(fgH * 0.68));
+    let gapBottom = -1;
+    for (let y = fgMaxY; y >= scanTop; y -= 1) {
+      if (rowCounts[y] === 0) {
+        gapBottom = y;
+        break;
+      }
+    }
+    if (gapBottom !== -1) {
+      const captionH = fgMaxY - gapBottom;
+      let mainBottom = gapBottom;
+      while (mainBottom > fgMinY && rowCounts[mainBottom] === 0) {
+        mainBottom -= 1;
+      }
+      if (captionH > 0 && captionH < fgH * 0.24 && mainBottom > fgMinY + Math.floor(fgH * 0.35)) {
+        fgMaxY = mainBottom;
+        // 同步更新截断后的水平包围盒
+        let nx0 = workW;
+        let nx1 = -1;
+        for (let y = fgMinY; y <= fgMaxY; y += 1) {
+          const off = y * workW;
+          for (let x = fgMinX; x <= fgMaxX; x += 1) {
+            if (data[(off + x) * 4 + 3] >= 128) {
+              if (x < nx0) nx0 = x;
+              if (x > nx1) nx1 = x;
+            }
+          }
+        }
+        if (nx1 >= nx0) {
+          fgMinX = nx0;
+          fgMaxX = nx1;
+        }
+        // 追加残余尖角检查：若截断后底边 8% 内仍有全空行隔离的极小残块（如对话气泡小三角尖），一并裁除
+        const postH = fgMaxY - fgMinY + 1;
+        const tipScanTop = Math.max(fgMinY + Math.floor(postH * 0.8), fgMaxY - Math.floor(postH * 0.14));
+        let tipGap = -1;
+        for (let y = fgMaxY; y >= tipScanTop; y -= 1) {
+          if (rowCounts[y] === 0) {
+            tipGap = y;
+            break;
+          }
+        }
+        if (tipGap !== -1) {
+          const tipH = fgMaxY - tipGap;
+          let tipFg = 0;
+          for (let y = tipGap + 1; y <= fgMaxY; y += 1) tipFg += rowCounts[y];
+          if (tipH > 0 && tipH < postH * 0.08 && tipFg < fgTotal * 0.015) {
+            let cleanBot = tipGap;
+            while (cleanBot > fgMinY && rowCounts[cleanBot] === 0) cleanBot -= 1;
+            if (cleanBot > fgMinY + Math.floor(postH * 0.5)) {
+              fgMaxY = cleanBot;
+              let rx0 = workW;
+              let rx1 = -1;
+              for (let y = fgMinY; y <= fgMaxY; y += 1) {
+                const off = y * workW;
+                for (let x = fgMinX; x <= fgMaxX; x += 1) {
+                  if (data[(off + x) * 4 + 3] >= 128) {
+                    if (x < rx0) rx0 = x;
+                    if (x > rx1) rx1 = x;
+                  }
+                }
+              }
+              if (rx1 >= rx0) {
+                fgMinX = rx0;
+                fgMaxX = rx1;
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // 2. 下半身废豆收底（仅用于真实拍摄图 realistic；korean/chibi 纯白底 AI 图只裁四周白边不腰斩；anime 严禁 YCbCr 切脸）
+  let didTrimBottom = false;
+  let extraMarginForFullAnime = false;
+  if (sceneMode === 'realistic') {
+    const curW = fgMaxX - fgMinX + 1;
+    const curH = fgMaxY - fgMinY + 1;
+    const botStart = Math.max(fgMinY, fgMaxY - Math.floor(curH * 0.15));
+    let wideBotRows = 0;
+    let botRowsTotal = 0;
+    for (let y = botStart; y <= fgMaxY; y += 1) {
+      botRowsTotal += 1;
+      if (rowCounts[y] > curW * 0.72) {
+        wideBotRows += 1;
+      }
+    }
+    const isBottomHeavy =
+      botRowsTotal > 0 && wideBotRows / botRowsTotal >= 0.45 && fgMaxY >= workH * 0.88;
+
+    if (isBottomHeavy) {
+      const skinRowCount = new Int32Array(curH);
+      let skinTotal = 0;
+      for (let ry = 0; ry < curH; ry += 1) {
+        const y = fgMinY + ry;
+        const off = y * workW;
+        for (let x = fgMinX; x <= fgMaxX; x += 1) {
+          const p = (off + x) * 4;
+          if (data[p + 3] < 128) continue;
+          if (isSkinRgbYcbcr(data[p], data[p + 1], data[p + 2])) {
+            skinRowCount[ry] += 1;
+            skinTotal += 1;
+          }
+        }
+      }
+      if (skinTotal >= curW * curH * 0.02) {
+        const upperLimit = Math.floor(curH * 0.62);
+        let rowPeak = 0;
+        for (let ry = 0; ry < upperLimit; ry += 1) {
+          if (skinRowCount[ry] > rowPeak) rowPeak = skinRowCount[ry];
+        }
+        const thresh = Math.max(2, Math.floor(rowPeak * 0.35));
+        let faceTop = -1;
+        let faceBot = -1;
+        let lowStreak = 0;
+        for (let ry = 0; ry < Math.floor(curH * 0.74); ry += 1) {
+          if (skinRowCount[ry] >= thresh) {
+            if (faceTop === -1) faceTop = ry;
+            faceBot = ry;
+            lowStreak = 0;
+          } else if (faceTop !== -1) {
+            lowStreak += 1;
+            if (lowStreak >= Math.max(3, Math.floor(curH * 0.03))) break;
+          }
+        }
+        if (faceTop !== -1 && faceBot > faceTop + Math.max(6, Math.floor(curH * 0.08))) {
+          const faceH = faceBot - faceTop;
+          const faceBotAbsY = fgMinY + faceBot;
+          const keepRatio = targetLongest <= 64 ? 0.65 : 1.05;
+          const trimRatio = targetLongest <= 64 ? 0.6 : 1.0;
+          if (fgMaxY - faceBotAbsY > faceH * keepRatio) {
+            fgMaxY = Math.min(fgMaxY, Math.round(faceBotAbsY + faceH * trimRatio));
+            didTrimBottom = true;
+          }
+        }
+      }
+      if (!didTrimBottom) {
+        const curSide = Math.max(curW, curH);
+        const curSqFill = fgTotal / Math.max(1, curSide * curSide);
+        if (curSqFill > 0.74) {
+          // 满盘贴底半身图（如三人合照深炭灰毛衣），向上收紧底边直到方板等效填充率 <= 0.61（最多裁底 28%，绝不切脸）
+          const minKeepH = Math.round(curH * 0.72);
+          let accFg = fgTotal;
+          let newMaxY = fgMaxY;
+          while (newMaxY - fgMinY + 1 > minKeepH) {
+            const nextH = newMaxY - fgMinY;
+            const nextSide = Math.max(curW, nextH);
+            if (accFg / Math.max(1, nextSide * nextSide) <= 0.61) break;
+            accFg -= rowCounts[newMaxY];
+            newMaxY -= 1;
+          }
+          if (newMaxY < fgMaxY) {
+            fgMaxY = newMaxY;
+            didTrimBottom = true;
+          }
+        }
+      }
+    }
+  } else if (sceneMode === 'anime') {
+    const curW = fgMaxX - fgMinX + 1;
+    const curH = fgMaxY - fgMinY + 1;
+    const botStart = Math.max(fgMinY, fgMaxY - Math.floor(curH * 0.15));
+    let wideBotRows = 0;
+    let botRowsTotal = 0;
+    for (let y = botStart; y <= fgMaxY; y += 1) {
+      botRowsTotal += 1;
+      if (rowCounts[y] > curW * 0.72) {
+        wideBotRows += 1;
+      }
+    }
+    const isBottomHeavy =
+      botRowsTotal > 0 && wideBotRows / botRowsTotal >= 0.45 && fgMaxY >= workH * 0.88;
+    if (isBottomHeavy) {
+      let curFgTotal = 0;
+      for (let y = fgMinY; y <= fgMaxY; y += 1) {
+        const off = y * workW;
+        for (let x = fgMinX; x <= fgMaxX; x += 1) {
+          if (data[(off + x) * 4 + 3] >= 128) curFgTotal += 1;
+        }
+      }
+      const curSide = Math.max(curW, curH);
+      const curSqFill = curFgTotal / Math.max(1, curSide * curSide);
+      if (curSqFill > 0.74) {
+        // 满幅贴边二次元头像：最多轻度修剪底部 14% 冗余衣摆，100% 完整保留五官与嘴巴
+        const nextMaxY = Math.min(fgMaxY, fgMinY + Math.round(curH * 0.86) - 1);
+        if (nextMaxY < fgMaxY) {
+          fgMaxY = nextMaxY;
+          didTrimBottom = true;
+        }
+        extraMarginForFullAnime = true;
+      }
+    }
+  }
+
+  // 3. 计算安全透明留边（约 1 颗拼豆格宽；满幅二次元头像四周留 ~5.5% 舒适留边控豆数）
+  const fgW = fgMaxX - fgMinX + 1;
+  const fgH = fgMaxY - fgMinY + 1;
+  const isNearSquare = Math.max(workW / workH, workH / workW) <= 1.15;
+  const keepSquare =
+    sceneMode === 'chibi' ||
+    ((sceneMode === 'korean' || (sceneMode === 'anime' && didTrimBottom)) && isNearSquare);
+
+  let boxW = fgW;
+  let boxH = fgH;
+  if (keepSquare) {
+    const side = Math.max(fgW, fgH);
+    boxW = side;
+    boxH = side;
+  }
+
+  const maxSide = Math.max(boxW, boxH);
+  const padPx = extraMarginForFullAnime
+    ? Math.max(4, Math.ceil(maxSide * 0.055))
+    : Math.max(2, Math.ceil(maxSide / Math.max(8, targetLongest - 2)));
+  const outW = boxW + padPx * 2;
+  const outH = boxH + padPx * 2;
+  const offX = padPx + Math.floor((boxW - fgW) / 2);
+  const offY = padPx + Math.floor((boxH - fgH) / 2);
+
+  const out = new Uint8ClampedArray(outW * outH * 4);
+  const cornerClipW = didTrimBottom ? Math.max(2, Math.round(fgW * 0.05)) : 0;
+  const cornerClipH = didTrimBottom ? Math.max(2, Math.round(fgW * 0.05)) : 0;
+
+  for (let y = 0; y < fgH; y += 1) {
+    const sy = fgMinY + y;
+    const dy = offY + y;
+    for (let x = 0; x < fgW; x += 1) {
+      const sx = fgMinX + x;
+      // 对收底截断的底边左右 5% 区域做柔和圆角收边
+      if (didTrimBottom && y >= fgH - cornerClipH) {
+        const ly = y - (fgH - cornerClipH);
+        if (x < cornerClipW) {
+          const lx = cornerClipW - x;
+          if ((lx * lx) / (cornerClipW * cornerClipW) + (ly * ly) / (cornerClipH * cornerClipH) > 1) {
+            continue;
+          }
+        } else if (x >= fgW - cornerClipW) {
+          const lx = x - (fgW - cornerClipW - 1);
+          if ((lx * lx) / (cornerClipW * cornerClipW) + (ly * ly) / (cornerClipH * cornerClipH) > 1) {
+            continue;
+          }
+        }
+      }
+      const si = (sy * workW + sx) * 4;
+      const di = (dy * outW + (offX + x)) * 4;
+      out[di] = data[si];
+      out[di + 1] = data[si + 1];
+      out[di + 2] = data[si + 2];
+      out[di + 3] = data[si + 3];
+    }
+  }
+
+  return { data: out, width: outW, height: outH };
 }
 
 /**
@@ -409,6 +817,13 @@ export function computeCornerFloodFillMask(
     return best;
   })();
 
+  const isLightGrayBg =
+    !pureWhiteCorner &&
+    seedAvgLab !== null &&
+    seedAvgLab[0] >= 80 &&
+    seedAvgLab[0] <= 95.5 &&
+    Math.hypot(seedAvgLab[1], seedAvgLab[2]) < 5;
+
   // 临时形态学闭运算封堵细微轮廓断口，严禁背景洪水填充灌入表情包/角色白色腹部
   const barrierMask = new Uint8Array(totalPixels);
   if (seedAvgLab) {
@@ -425,10 +840,11 @@ export function computeCornerFloodFillMask(
         const pIdx = sy * width + sx;
         if (data[pIdx * 4 + 3] < 24) continue;
         const pLab = getPixelLab(pIdx);
-        // 明显偏离背景色的深色线条或实色前景作为闭运算墨线
+        // 明显偏离背景色的深色线条、浅灰气泡边框或实色前景作为闭运算墨线
         if (
           deltaE2000(pLab, seedAvgLab) >= (pureWhiteCorner ? 18 : 14) ||
-          (seedAvgLab[0] > 78 && pLab[0] < (pureWhiteCorner ? 60 : 72))
+          (seedAvgLab[0] > 78 && pLab[0] < (pureWhiteCorner ? 60 : 72)) ||
+          (isLightGrayBg && seedAvgLab[0] - pLab[0] >= 7)
         ) {
           inkSmall[by * bw + bx] = 1;
         }
@@ -468,9 +884,13 @@ export function computeCornerFloodFillMask(
     }
 
     const seedLab = pureWhiteCorner ?? cornerLab;
-    const seedMatchLimit = pureWhiteCorner ? 6.0 : 14;
-    const globalDeltaLimit = pureWhiteCorner ? Math.min(deltaEThreshold, 7.5) : Math.max(deltaEThreshold, 16);
-    const stepDeltaLimit = pureWhiteCorner ? 7.0 : 10;
+    const seedMatchLimit = pureWhiteCorner ? 6.0 : isLightGrayBg ? 10 : 14;
+    const globalDeltaLimit = pureWhiteCorner
+      ? Math.min(deltaEThreshold, 7.5)
+      : isLightGrayBg
+        ? 12
+        : Math.max(deltaEThreshold, 16);
+    const stepDeltaLimit = pureWhiteCorner ? 7.0 : isLightGrayBg ? 6.5 : 10;
 
     let head = 0;
     let tail = 0;
@@ -1035,18 +1455,24 @@ function quantizePixelsToBeads(
   width: number,
   height: number,
   options: ConvertOptions,
+  bgAlreadyMasked = false,
+  hasSemanticAlpha = false,
 ): ConvertResult {
   const activePalette = options.palette && options.palette.length > 0 ? options.palette : palette;
   const isKorean = options.sceneMode === 'korean';
+  const isSmallGrid = Math.max(width, height) <= 64;
   const profile = isKorean ? koreanProfile : styleProfiles[options.generationStyle ?? 'cartoon'];
   const requestedSpeckleStrength = options.speckleReduction ?? 0;
   const speckleStrength =
     requestedSpeckleStrength > 0 ? clampStrength(requestedSpeckleStrength + profile.postStrengthBias) : 0;
+  // 小板采样阶段不做粗糙阶梯量化，后处理强度上限钳位为 1 保护 2 颗豆的眼睛/花朵
+  const sampleSpeckleStrength = isSmallGrid ? 0 : speckleStrength;
+  const postSpeckleStrength = isSmallGrid ? Math.min(speckleStrength, 1) : speckleStrength;
   const preserveDarkLines = options.preserveDarkLines ?? options.generationStyle !== 'realistic';
   const mergeDeltaEThreshold = options.mergeDeltaEThreshold;
 
   const bgMask =
-    options.backgroundMode === 'remove-white'
+    !bgAlreadyMasked && options.backgroundMode === 'remove-white'
       ? options.generationStyle === 'realistic'
         ? computePortraitBackgroundMask(data, sourceWidth, sourceHeight)
         : computeCornerFloodFillMask(data, sourceWidth, sourceHeight, options.removeBackgroundDeltaE ?? 14)
@@ -1060,11 +1486,19 @@ function quantizePixelsToBeads(
     height,
     bgMask,
     profile,
-    speckleStrength,
+    sampleSpeckleStrength,
     preserveDarkLines,
     isKorean,
+    isSmallGrid,
   );
-  const ranked = rankPaletteColors(sampledCells, options, activePalette, profile, isKorean);
+  const ranked = rankPaletteColors(
+    sampledCells,
+    options,
+    activePalette,
+    profile,
+    isKorean,
+    options.generationStyle === 'realistic',
+  );
   const candidates = selectCandidateColors(
     ranked,
     Math.max(2, options.maxColors),
@@ -1078,25 +1512,29 @@ function quantizePixelsToBeads(
   let baseCells: Array<string | null>;
 
   if (useDithering) {
+    const ditherStrength = isSmallGrid
+      ? Math.min(options.ditherStrength ?? 0.22, 0.08)
+      : (options.ditherStrength ?? 0.22);
     const dithered = applyControlledFloydSteinberg(
       sampledCells,
       width,
       height,
       candidates,
-      options.ditherStrength ?? 0.22,
+      ditherStrength,
     );
-    // 写实轻量去噪：清理零星抖动麻点且保留五官高对比色
-    const smoothed = reduceTinyRegions(dithered, width, height, 2, candidates, 9.0, false);
-    baseCells = reduceSpeckles(smoothed, width, height, 2, candidates, 11.5);
+    // 写实轻量去噪：小板收紧至 strength=1 保护 10 格小脸五官
+    const rLevel = isSmallGrid ? 1 : 2;
+    const smoothed = reduceTinyRegions(dithered, width, height, rLevel, candidates, 9.0, false);
+    baseCells = reduceSpeckles(smoothed, width, height, rLevel, candidates, 11.5);
   } else {
     const cellRgbCache = new Map<number, PaletteColor>();
     const cells = sampledCells.map((cell) => chooseCellColor(cell, candidates, profile, cellRgbCache));
-    const mergedCells = mergeSimilarColors(cells, speckleStrength, candidates, mergeDeltaEThreshold);
+    const mergedCells = mergeSimilarColors(cells, postSpeckleStrength, candidates, mergeDeltaEThreshold);
     const compactCells = reduceTinyRegions(
       mergedCells,
       width,
       height,
-      speckleStrength,
+      postSpeckleStrength,
       candidates,
       mergeDeltaEThreshold,
       isKorean,
@@ -1105,7 +1543,7 @@ function quantizePixelsToBeads(
       compactCells,
       width,
       height,
-      speckleStrength,
+      postSpeckleStrength,
       candidates,
       mergeDeltaEThreshold,
     );
@@ -1115,7 +1553,7 @@ function quantizePixelsToBeads(
     baseCells,
     width,
     height,
-    options.minIslandSize ?? 15,
+    isSmallGrid ? 6 : (options.minIslandSize ?? 15),
   );
   // Step 1.3：网格层 8-连通 L 型冗余拐角细化（保留实心暗块与拓扑连通）
   const thinnedCells =
@@ -1124,23 +1562,27 @@ function quantizePixelsToBeads(
       : thinLShapedDarkLineCorners(prunedCells, width, height, candidates);
   // Step 2：空间边缘过渡抗锯齿脏豆吸附（保护高饱和五官）
   const snappedCells = snapEdgeAntialiasHalos(thinnedCells, width, height, candidates);
-  // Step 2.5：清理 4-孤立空间麻点杂色豆（保留连续 8-连通单宽线骨架与高对比瞳孔点缀）
+  // Step 2.5：清理 4-孤立空间麻点杂色豆（双向保护米白眼白与小板黑瞳）
   const cleanedCells = cleanupIsolatedSpeckles(
     snappedCells,
     width,
     height,
     candidates,
     options.generationStyle === 'realistic' ? 28 : 24,
+    false,
+    isSmallGrid,
   );
-  // Step 3：物理可熨烫单一连通保障（内部孔洞回填 + 断开主体/文字 H1 白底桥接 + 脆弱对角单点实体色加固）
+  // Step 3：物理连通保障（无贴纸白圈、无跨空域 3 格白柱，语义透明图防误填背景空洞）
   const connectedCells = ensurePhysicallyConnected(
     cleanedCells,
     width,
     height,
     activePalette,
     options.sceneMode ?? (options.generationStyle === 'realistic' ? 'realistic' : 'anime'),
+    hasSemanticAlpha,
+    options.bridgeMode ?? 'adjacent_only',
   );
-  // Step 3.5：填洞加固后再温和清理一次完全孤立单豆（same8 === 0），不产生空洞且保护眼白高光
+  // Step 3.5：填洞加固后再温和清理一次完全孤立单豆（same8 === 0），保护眼白高光与黑瞳
   const polishedCells = cleanupIsolatedSpeckles(
     connectedCells,
     width,
@@ -1148,6 +1590,7 @@ function quantizePixelsToBeads(
     candidates,
     options.generationStyle === 'realistic' ? 28 : 24,
     true,
+    isSmallGrid,
   );
   // 最后清理全局极微量抗锯齿零星色号（放在连通填洞后，确保总豆数准确反映最终成图）
   const finalCells = mergeTraceAntialiasColors(
@@ -1175,6 +1618,7 @@ function cleanupIsolatedSpeckles(
   candidates: PaletteColor[],
   maxDeltaE = 24,
   onlyZeroDegree = false,
+  isSmallGrid = false,
 ): Array<string | null> {
   const colorMap = new Map<string, PaletteColor>();
   for (const c of candidates) colorMap.set(c.id, c);
@@ -1219,19 +1663,33 @@ function cleanupIsolatedSpeckles(
         if (same8 === 2) continue;
         if (onlyZeroDegree && same8 !== 0) continue;
 
-        // 仅保护内部（adj4.length === 4）的纯白眼白/高光豆（至少邻接 1 颗深色瞳孔/睫毛），避免保护外轮廓白痘点
+        // 放宽内部眼白/米白高光保护，杜绝 08 等米白眼白被吞光，同时避免保护外轮廓白痘点
         const selfCol = lookup(cid);
         if (!selfCol) continue;
         const selfChroma = Math.hypot(selfCol.lab[1], selfCol.lab[2]);
+        const minEyeL = isSmallGrid ? 80 : 86;
         const isPureEyeHighlight =
           adj4.length === 4 &&
-          selfCol.lab[0] > 93 &&
-          selfChroma < 10 &&
+          selfCol.lab[0] > minEyeL &&
+          selfChroma < 16 &&
           adj4.some((nid) => {
             const nc = lookup(nid);
-            return Boolean(nc && nc.lab[0] < 38);
+            return Boolean(nc && nc.lab[0] < 42);
           });
         if (isPureEyeHighlight) continue;
+
+        // 小板下放宽深色五官豁免至 L* < 38，严禁为凑指标擦除眼睛嘴巴
+        if (
+          isSmallGrid &&
+          adj4.length === 4 &&
+          selfCol.lab[0] < 38 &&
+          adj4.filter((nid) => {
+            const nc = lookup(nid);
+            return Boolean(nc && nc.lab[0] > 58);
+          }).length >= 2
+        ) {
+          continue;
+        }
 
         // 在 4-邻域（不够则 8-邻域）寻找众数替换色
         const pool = adj4.length >= 2 ? adj4 : adj8;
@@ -1427,8 +1885,8 @@ export function snapEdgeAntialiasHalos(
     return false;
   };
 
-  const out = cells.slice();
-  const isDarkOutAt = (idx: number): boolean => isDarkForConn(out[idx]);
+  let curr = cells.slice();
+  const isDarkOutAt = (idx: number): boolean => isDarkForConn(curr[idx]);
   const axisPairs: Array<[[number, number], [number, number]]> = [
     [[-1, 0], [1, 0]],
     [[0, -1], [0, 1]],
@@ -1436,65 +1894,74 @@ export function snapEdgeAntialiasHalos(
     [[-1, 1], [1, -1]],
   ];
 
-  for (let y = 1; y < height - 1; y += 1) {
-    for (let x = 1; x < width - 1; x += 1) {
-      const idx = y * width + x;
-      const pId = out[idx];
-      if (!pId) continue;
-      const pCol = lookup(pId);
-      if (!pCol) continue;
-      if (isPartOf2x2Solid(x, y, pId)) continue;
+  // 2 轮吸附以消除第一轮后新暴露的单宽抗锯齿过渡脏豆
+  for (let pass = 0; pass < 2; pass += 1) {
+    let changed = false;
+    for (let y = 1; y < height - 1; y += 1) {
+      for (let x = 1; x < width - 1; x += 1) {
+        const idx = y * width + x;
+        const pId = curr[idx];
+        if (!pId) continue;
+        const pCol = lookup(pId);
+        if (!pCol) continue;
+        if (isPartOf2x2Solid(x, y, pId)) continue;
 
-      const pChroma = Math.hypot(pCol.lab[1], pCol.lab[2]);
-      for (const [[dx1, dy1], [dx2, dy2]] of axisPairs) {
-        const id1 = out[(y + dy1) * width + (x + dx1)];
-        const id2 = out[(y + dy2) * width + (x + dx2)];
-        if (!id1 || !id2 || id1 === pId || id2 === pId) continue;
-        const c1 = lookup(id1);
-        const c2 = lookup(id2);
-        if (!c1 || !c2) continue;
+        const pChroma = Math.hypot(pCol.lab[1], pCol.lab[2]);
+        for (const [[dx1, dy1], [dx2, dy2]] of axisPairs) {
+          const id1 = curr[(y + dy1) * width + (x + dx1)];
+          const id2 = curr[(y + dy2) * width + (x + dx2)];
+          if (!id1 || !id2 || id1 === pId || id2 === pId) continue;
+          const c1 = lookup(id1);
+          const c2 = lookup(id2);
+          if (!c1 || !c2) continue;
 
-        let aId = id1;
-        let bId = id2;
-        let aCol = c1;
-        let bCol = c2;
-        if (c1.lab[0] > c2.lab[0]) {
-          aId = id2;
-          bId = id1;
-          aCol = c2;
-          bCol = c1;
+          let aId = id1;
+          let bId = id2;
+          let aCol = c1;
+          let bCol = c2;
+          if (c1.lab[0] > c2.lab[0]) {
+            aId = id2;
+            bId = id1;
+            aCol = c2;
+            bCol = c1;
+          }
+          if (bCol.lab[0] - aCol.lab[0] < 25) continue;
+
+          const vL = bCol.lab[0] - aCol.lab[0];
+          const vA = bCol.lab[1] - aCol.lab[1];
+          const vB = bCol.lab[2] - aCol.lab[2];
+          const lenSq = vL * vL + vA * vA + vB * vB;
+          if (lenSq < 1e-4) continue;
+
+          const dL = pCol.lab[0] - aCol.lab[0];
+          const dA = pCol.lab[1] - aCol.lab[1];
+          const dB = pCol.lab[2] - aCol.lab[2];
+          const t = (dL * vL + dA * vA + dB * vB) / lenSq;
+          if (t < 0.12 || t > 0.88) continue;
+
+          const perpL = dL - t * vL;
+          const perpA = dA - t * vA;
+          const perpB = dB - t * vB;
+          const dPerp = Math.sqrt(perpL * perpL + perpA * perpA + perpB * perpB);
+          if (dPerp >= 16) continue;
+          // 保护高饱和独立五官色（红唇/彩瞳/腮红）
+          if (pChroma > 36 && dPerp > 8) continue;
+
+          // 默认吸附到浅色主填充色 B；若破坏暗色线条 A 的局部 8-连通性则吸附到 A
+          const wouldBreakDark =
+            pCol.lab[0] < 48 && !remainsOne8ComponentIn3x3(isDarkOutAt, width, height, x, y);
+          const nextId = wouldBreakDark ? aId : bId;
+          if (nextId !== pId) {
+            curr[idx] = nextId;
+            changed = true;
+          }
+          break;
         }
-        if (bCol.lab[0] - aCol.lab[0] < 25) continue;
-
-        const vL = bCol.lab[0] - aCol.lab[0];
-        const vA = bCol.lab[1] - aCol.lab[1];
-        const vB = bCol.lab[2] - aCol.lab[2];
-        const lenSq = vL * vL + vA * vA + vB * vB;
-        if (lenSq < 1e-4) continue;
-
-        const dL = pCol.lab[0] - aCol.lab[0];
-        const dA = pCol.lab[1] - aCol.lab[1];
-        const dB = pCol.lab[2] - aCol.lab[2];
-        const t = (dL * vL + dA * vA + dB * vB) / lenSq;
-        if (t < 0.12 || t > 0.88) continue;
-
-        const perpL = dL - t * vL;
-        const perpA = dA - t * vA;
-        const perpB = dB - t * vB;
-        const dPerp = Math.sqrt(perpL * perpL + perpA * perpA + perpB * perpB);
-        if (dPerp >= 16) continue;
-        // 保护高饱和独立五官色（红唇/彩瞳/腮红）
-        if (pChroma > 36 && dPerp > 8) continue;
-
-        // 默认吸附到浅色主填充色 B；若破坏暗色线条 A 的局部 8-连通性则吸附到 A
-        const wouldBreakDark =
-          pCol.lab[0] < 48 && !remainsOne8ComponentIn3x3(isDarkOutAt, width, height, x, y);
-        out[idx] = wouldBreakDark ? aId : bId;
-        break;
       }
     }
+    if (!changed) break;
   }
-  return out;
+  return curr;
 }
 
 /**
@@ -1509,6 +1976,8 @@ export function ensurePhysicallyConnected(
   height: number,
   activePalette: PaletteColor[],
   sceneMode: string,
+  hasSemanticAlpha = false,
+  bridgeMode: 'none' | 'adjacent_only' | 'white_bridge' = 'adjacent_only',
 ): Array<string | null> {
   const total = width * height;
   if (total === 0) return cells;
@@ -1520,7 +1989,7 @@ export function ensurePhysicallyConnected(
 
   const out = cells.slice();
 
-  // 1. 回填与外边缘不连通的内部封闭空洞（非 anime/chibi 仅回填 <= 220 格的小空洞，防误填）
+  // 1. 回填与外边缘不连通的内部封闭空洞；语义抠图模式严控上限避免误填双马尾等大块镂空背景
   const extEmpty = new Uint8Array(total);
   const q = new Int32Array(total);
   let head = 0;
@@ -1549,7 +2018,11 @@ export function ensurePhysicallyConnected(
     if (cy < height - 1) pushEmpty(curr + width);
   }
 
-  const maxHoleFill = sceneMode === 'anime' || sceneMode === 'chibi' ? total : 220;
+  const maxHoleFill = hasSemanticAlpha
+    ? Math.max(16, Math.round(total * 0.015))
+    : sceneMode === 'anime' || sceneMode === 'chibi'
+      ? total
+      : 220;
   const holeVisited = new Uint8Array(total);
   for (let start = 0; start < total; start += 1) {
     if (out[start] || extEmpty[start] || holeVisited[start]) continue;
@@ -1629,15 +2102,15 @@ export function ensurePhysicallyConnected(
   // 清理外部游离飞须/孤立噪点碎块
   if (comps.length > 1) {
     if (sceneMode === 'anime') {
-      // 保留主体与文字有效块（>= 5 颗），丢弃极小压缩尘点
+      // 保留主体与文字有效块（>= 6 颗），丢弃极小压缩尘点
       for (let i = 1; i < comps.length; i += 1) {
-        if (comps[i].length < 5) {
+        if (comps[i].length < 6) {
           for (const p of comps[i]) out[p] = null;
         }
       }
       comps = collectComponents8();
     } else {
-      // chibi / korean / realistic：只保留最大主连通块（及非常大的有效人物块 >= 8% 总豆数），剔除飞须碎豆
+      // chibi / korean / realistic：仅保留最大主块及较大有效人物块，剔除飞须碎豆
       const minKeep = Math.max(40, Math.floor(comps[0].length * 0.08));
       for (let i = 1; i < comps.length; i += 1) {
         if (comps[i].length < minKeep) {
@@ -1648,65 +2121,66 @@ export function ensurePhysicallyConnected(
     }
   }
 
-  // 若仍存在多个合法分离块（如微信表情包底部文字与角色之间），以 1 格宽 H1 白底贴纸包边与最短桥接连体
-  if (comps.length > 1) {
-    // 1 格膨胀 H1 贴纸底托（把相近文字连成一整条）
-    const toWhite: number[] = [];
-    for (let y = 0; y < height; y += 1) {
-      for (let x = 0; x < width; x += 1) {
-        const idx = y * width + x;
-        if (out[idx]) continue;
-        const hasAdj =
-          (x > 0 && out[idx - 1]) ||
-          (x < width - 1 && out[idx + 1]) ||
-          (y > 0 && out[idx - width]) ||
-          (y < height - 1 && out[idx + width]);
-        if (hasAdj) toWhite.push(idx);
-      }
-    }
-    for (const idx of toWhite) out[idx] = backingId;
-
-    // 重复用最短 H1 桥接把所有剩余分离块连接到最大主块
-    comps = collectComponents8();
-    while (comps.length > 1) {
-      const mainPixels = comps[0];
+  // 彻底移除无差别外扩 H1 贴纸白圈；仅在显式 white_bridge 或邻近距离 <= 2 格时做微贴合
+  if (comps.length > 1 && bridgeMode !== 'none') {
+    const findClosestPair = (mainPixels: number[], sub: number[]) => {
       let bestA = mainPixels[0];
-      let bestB = comps[1][0];
-      let bestD = Number.POSITIVE_INFINITY;
-      const stepM = Math.max(1, Math.floor(mainPixels.length / 400));
+      let bestB = sub[0];
+      let bestCheb = Number.POSITIVE_INFINITY;
+      let bestD2 = Number.POSITIVE_INFINITY;
+      const stepM = Math.max(1, Math.floor(mainPixels.length / 600));
+      const stepS = Math.max(1, Math.floor(sub.length / 200));
+      for (let i = 0; i < mainPixels.length; i += stepM) {
+        const mx = mainPixels[i] % width;
+        const my = Math.floor(mainPixels[i] / width);
+        for (let j = 0; j < sub.length; j += stepS) {
+          const sx = sub[j] % width;
+          const sy = Math.floor(sub[j] / width);
+          const cheb = Math.max(Math.abs(mx - sx), Math.abs(my - sy));
+          const d2 = (mx - sx) * (mx - sx) + (my - sy) * (my - sy);
+          if (cheb < bestCheb || (cheb === bestCheb && d2 < bestD2)) {
+            bestCheb = cheb;
+            bestD2 = d2;
+            bestA = mainPixels[i];
+            bestB = sub[j];
+          }
+        }
+      }
+      return { bestA, bestB, bestCheb };
+    };
+
+    if (bridgeMode === 'adjacent_only') {
+      const mainPixels = comps[0];
       for (let cIdx = 1; cIdx < comps.length; cIdx += 1) {
-        const sub = comps[cIdx];
-        const stepS = Math.max(1, Math.floor(sub.length / 120));
-        for (let i = 0; i < mainPixels.length; i += stepM) {
-          const mx = mainPixels[i] % width;
-          const my = Math.floor(mainPixels[i] / width);
-          for (let j = 0; j < sub.length; j += stepS) {
-            const sx = sub[j] % width;
-            const sy = Math.floor(sub[j] / width);
-            const dist = (mx - sx) * (mx - sx) + (my - sy) * (my - sy);
-            if (dist < bestD) {
-              bestD = dist;
-              bestA = mainPixels[i];
-              bestB = sub[j];
-            }
+        const { bestA, bestB, bestCheb } = findClosestPair(mainPixels, comps[cIdx]);
+        // 仅当次要块与主块距离 <= 2 格时用 1 格宽相邻色/H1 微贴合；跨空域保持自然分体
+        if (bestCheb <= 2) {
+          const fillId = out[bestA] ?? backingId;
+          let x = bestA % width;
+          let y = Math.floor(bestA / width);
+          const tx = bestB % width;
+          const ty = Math.floor(bestB / width);
+          while (x !== tx || y !== ty) {
+            if (!out[y * width + x]) out[y * width + x] = fillId;
+            if (x !== tx) x += x < tx ? 1 : -1;
+            else if (y !== ty) y += y < ty ? 1 : -1;
           }
         }
       }
-      // 画一条 3 格宽的 4-连通 H1 桥（曼哈顿折线），确保物理熨烫更结实
-      let x = bestA % width;
-      let y = Math.floor(bestA / width);
-      const tx = bestB % width;
-      const ty = Math.floor(bestB / width);
-      while (x !== tx || y !== ty) {
-        for (let bx = x - 1; bx <= x + 1; bx += 1) {
-          if (bx >= 0 && bx < width && !out[y * width + bx]) {
-            out[y * width + bx] = backingId;
-          }
+    } else if (bridgeMode === 'white_bridge') {
+      while (comps.length > 1) {
+        const { bestA, bestB } = findClosestPair(comps[0], comps[1]);
+        let x = bestA % width;
+        let y = Math.floor(bestA / width);
+        const tx = bestB % width;
+        const ty = Math.floor(bestB / width);
+        while (x !== tx || y !== ty) {
+          if (!out[y * width + x]) out[y * width + x] = backingId;
+          if (y !== ty) y += y < ty ? 1 : -1;
+          else if (x !== tx) x += x < tx ? 1 : -1;
         }
-        if (y !== ty) y += y < ty ? 1 : -1;
-        else if (x !== tx) x += x < tx ? 1 : -1;
+        comps = collectComponents8();
       }
-      comps = collectComponents8();
     }
   }
 
@@ -1764,9 +2238,11 @@ function sampleGridCells(
   speckleStrength: number,
   preserveDarkLines = false,
   preserveLipAccents = false,
+  isSmallGrid = false,
 ): SampledCell[] {
   const cells: SampledCell[] = [];
   const totalSamples = profile.sampleSide * profile.sampleSide;
+  const centerCoord = (profile.sampleSide - 1) / 2;
   const labCache = new Map<number, [number, number, number]>();
   const getLabCached = (rgb: [number, number, number]): [number, number, number] => {
     const key = (rgb[0] << 16) | (rgb[1] << 8) | rgb[2];
@@ -1782,13 +2258,20 @@ function sampleGridCells(
     for (let x = 0; x < width; x += 1) {
       const samples: Array<[number, number, number]> = [];
       const rawSamples: Array<[number, number, number]> = [];
+      const centerDarkSamples: Array<[number, number, number]> = [];
       let backgroundCount = 0;
+      let wSum = 0;
+      let wr = 0;
+      let wg = 0;
+      let wb = 0;
       let r = 0;
       let g = 0;
       let b = 0;
 
       for (let sy = 0; sy < profile.sampleSide; sy += 1) {
+        const isCenterY = Math.abs(sy - centerCoord) <= 1.05;
         for (let sx = 0; sx < profile.sampleSide; sx += 1) {
+          const isCenter3x3 = isCenterY && Math.abs(sx - centerCoord) <= 1.05;
           const sourceX = Math.min(
             sourceWidth - 1,
             Math.max(0, Math.floor(((x + (sx + 0.5) / profile.sampleSide) / width) * sourceWidth)),
@@ -1811,6 +2294,18 @@ function sampleGridCells(
           r += simplified[0];
           g += simplified[1];
           b += simplified[2];
+          if (isSmallGrid) {
+            const dx = sx - centerCoord;
+            const dy = sy - centerCoord;
+            const gw = Math.exp(-(dx * dx + dy * dy) / 4.5);
+            wSum += gw;
+            wr += rgb[0] * gw;
+            wg += rgb[1] * gw;
+            wb += rgb[2] * gw;
+            if (isCenter3x3 && getLabCached(rgb)[0] < 34) {
+              centerDarkSamples.push(rgb);
+            }
+          }
         }
       }
 
@@ -1826,39 +2321,67 @@ function sampleGridCells(
         const darkAbsolute = sampleLabs
           .filter((item) => item.lab[0] < 30)
           .sort((a, b) => a.lab[0] - b.lab[0]);
-        // 即使格子背景占比较高（如 52×52 下的细外框），只要包含 >= 4 颗真正的纯黑描边像素也保留轮廓不让其断裂
-        if (darkAbsolute.length >= 4 && backgroundCount / totalSamples >= profile.backgroundThreshold) {
-          lineOverrideRgb = darkAbsolute[Math.floor(darkAbsolute.length / 2)].rgb;
-          forceOutlineKeep = true;
-        } else if (rawSamples.length >= 4 && backgroundCount / totalSamples < profile.backgroundThreshold) {
-          const sortedL = sampleLabs.map((item) => item.lab[0]).sort((a, b) => a - b);
-          const p75L = sortedL[Math.min(sortedL.length - 1, Math.floor(sortedL.length * 0.75))];
-          // 仅保真正的深色描边实线（L* < 32 且明度落差 >= 28），既保留眼镜框/眼瞳又避免把白猫灰纹与白衬衫褶皱误染成黑点
-          const darkLinePixels = sampleLabs
-            .filter((item) => p75L - item.lab[0] >= 28 && item.lab[0] < 32)
-            .sort((a, b) => a.lab[0] - b.lab[0]);
-          const minLineHits = Math.max(4, Math.ceil(rawSamples.length * 0.22));
 
-          if (darkLinePixels.length >= minLineHits) {
-            lineOverrideRgb = darkLinePixels[Math.floor(darkLinePixels.length / 2)].rgb;
-          } else if (preserveLipAccents) {
-            // 保留珊瑚粉红润嘴唇/腮红（a* > 16）不被肤色均值淹没
-            const accentPixels = sampleLabs
-              .filter((item) => item.lab[1] > 16)
-              .sort((a, b) => a.lab[1] - b.lab[1]);
-            if (accentPixels.length >= 3 && accentPixels.length / rawSamples.length >= 0.24) {
-              lipAccentRgb = accentPixels[Math.floor(accentPixels.length / 2)].rgb;
+        if (isSmallGrid) {
+          // 52×52 小板分级防黑面具采样：严禁 8.1% 外框膨胀与 22% 擦边黑线吞脸
+          if (darkAbsolute.length >= 14 && backgroundCount / totalSamples >= profile.backgroundThreshold) {
+            lineOverrideRgb = darkAbsolute[Math.floor(darkAbsolute.length / 2)].rgb;
+            forceOutlineKeep = true;
+          } else if (rawSamples.length >= 4 && backgroundCount / totalSamples < profile.backgroundThreshold) {
+            const sortedL = sampleLabs.map((item) => item.lab[0]).sort((a, b) => a - b);
+            const p75L = sortedL[Math.min(sortedL.length - 1, Math.floor(sortedL.length * 0.75))];
+            const darkLinePixels = sampleLabs
+              .filter((item) => p75L - item.lab[0] >= 28 && item.lab[0] < 34)
+              .sort((a, b) => a.lab[0] - b.lab[0]);
+            const minLineHits = Math.ceil(rawSamples.length * 0.3);
+            if (darkLinePixels.length >= minLineHits && centerDarkSamples.length >= 3) {
+              lineOverrideRgb = darkLinePixels[Math.floor(darkLinePixels.length / 2)].rgb;
+            } else if (preserveLipAccents) {
+              const accentPixels = sampleLabs
+                .filter((item) => item.lab[1] > 16)
+                .sort((a, b) => a.lab[1] - b.lab[1]);
+              if (accentPixels.length >= 3 && accentPixels.length / rawSamples.length >= 0.24) {
+                lipAccentRgb = accentPixels[Math.floor(accentPixels.length / 2)].rgb;
+              }
+            }
+          }
+        } else {
+          // 104×104 及以上大板保持原阈值逻辑不变，确保零退化
+          if (darkAbsolute.length >= 4 && backgroundCount / totalSamples >= profile.backgroundThreshold) {
+            lineOverrideRgb = darkAbsolute[Math.floor(darkAbsolute.length / 2)].rgb;
+            forceOutlineKeep = true;
+          } else if (rawSamples.length >= 4 && backgroundCount / totalSamples < profile.backgroundThreshold) {
+            const sortedL = sampleLabs.map((item) => item.lab[0]).sort((a, b) => a - b);
+            const p75L = sortedL[Math.min(sortedL.length - 1, Math.floor(sortedL.length * 0.75))];
+            const darkLinePixels = sampleLabs
+              .filter((item) => p75L - item.lab[0] >= 28 && item.lab[0] < 32)
+              .sort((a, b) => a.lab[0] - b.lab[0]);
+            const minLineHits = Math.max(4, Math.ceil(rawSamples.length * 0.22));
+
+            if (darkLinePixels.length >= minLineHits) {
+              lineOverrideRgb = darkLinePixels[Math.floor(darkLinePixels.length / 2)].rgb;
+            } else if (preserveLipAccents) {
+              const accentPixels = sampleLabs
+                .filter((item) => item.lab[1] > 16)
+                .sort((a, b) => a.lab[1] - b.lab[1]);
+              if (accentPixels.length >= 3 && accentPixels.length / rawSamples.length >= 0.24) {
+                lipAccentRgb = accentPixels[Math.floor(accentPixels.length / 2)].rgb;
+              }
             }
           }
         }
       }
 
+      const avgRgb: [number, number, number] | null =
+        samples.length > 0
+          ? isSmallGrid && wSum > 0
+            ? [Math.round(wr / wSum), Math.round(wg / wSum), Math.round(wb / wSum)]
+            : [Math.round(r / samples.length), Math.round(g / samples.length), Math.round(b / samples.length)]
+          : null;
+
       cells.push({
         samples,
-        average:
-          samples.length > 0
-            ? [Math.round(r / samples.length), Math.round(g / samples.length), Math.round(b / samples.length)]
-            : null,
+        average: avgRgb,
         backgroundShare: forceOutlineKeep ? 0 : backgroundCount / totalSamples,
         lineOverrideRgb,
         lipAccentRgb,
@@ -1868,12 +2391,46 @@ function sampleGridCells(
   return cells;
 }
 
+function portraitSafeDistance(
+  targetLab: [number, number, number],
+  candLab: [number, number, number],
+): number {
+  let d = deltaE2000(targetLab, candLab);
+  // 防止非绿色暖棕/黑发/肤色/白衣（target a* >= -1.5）被亮度接近的深苔藓绿豆（如 B23 a*=-8.7）跨轴误吸
+  if (targetLab[1] >= -1.5 && candLab[1] < -5.0) {
+    d += (-5.0 - candLab[1]) * 3.5;
+  }
+  // 防止非蓝色高明度白衣/浅灰（target L* > 55, b* >= -2.0）被冷浅蓝豆（b* < -7.5）跨轴误吸
+  if (targetLab[0] > 55 && targetLab[2] >= -2.0 && candLab[2] < -7.5 && candLab[1] < 8) {
+    d += (-7.5 - candLab[2]) * 2.5;
+  }
+  return d;
+}
+
+function nearestPortraitSafeColor(
+  rgb: [number, number, number],
+  candidates: PaletteColor[],
+): PaletteColor {
+  const targetLab = rgbToLab(rgb);
+  let best = candidates[0];
+  let bestScore = Number.POSITIVE_INFINITY;
+  for (let i = 0; i < candidates.length; i += 1) {
+    const score = portraitSafeDistance(targetLab, candidates[i].lab);
+    if (score < bestScore) {
+      bestScore = score;
+      best = candidates[i];
+    }
+  }
+  return best;
+}
+
 function rankPaletteColors(
   sampledCells: SampledCell[],
   options: ConvertOptions,
   activePalette: PaletteColor[],
   profile: StyleProfile,
   isKorean = false,
+  isRealistic = false,
 ): Array<{ color: PaletteColor; count: number; score: number }> {
   const counts = new Map<string, { color: PaletteColor; count: number }>();
   // 对同色阶 RGB 缓存最近拼豆色，将几十万采样点降为几千次查询
@@ -1883,7 +2440,9 @@ function rankPaletteColors(
     const key = (rgb[0] << 16) | (rgb[1] << 8) | rgb[2];
     let color = rgbCache.get(key);
     if (!color) {
-      color = nearestPaletteColor(rgb, activePalette);
+      color = isRealistic
+        ? nearestPortraitSafeColor(rgb, activePalette)
+        : nearestPaletteColor(rgb, activePalette);
       rgbCache.set(key, color);
     }
     const bucket = counts.get(color.id) ?? { color, count: 0 };
@@ -2415,11 +2974,12 @@ function preprocessPortraitForBeads(
   data: Uint8ClampedArray,
   width: number,
   height: number,
+  isSmallGrid = false,
 ): void {
   const total = width * height;
   if (total === 0) return;
 
-  // 步骤 0：线性 RGB 空间全局灰世界白平衡（剔除过暗/过曝极值，防止纯黑猫等偏色）
+  // 步骤 0：线性 RGB 空间中性灰世界白平衡（仅采样低饱和非肤色像素，防止暖肤色/紫红衣反偏推蓝推绿）
   let wbCount = 0;
   let sumLinR = 0;
   let sumLinG = 0;
@@ -2433,7 +2993,8 @@ function preprocessPortraitForBeads(
     const g = data[p + 1];
     const b = data[p + 2];
     const lum = 0.299 * r + 0.587 * g + 0.114 * b;
-    if (lum >= 25 && lum <= 240) {
+    const chroma = colorChroma([r, g, b]);
+    if (lum >= 60 && lum <= 242 && chroma <= 36 && !isSkinRgbYcbcr(r, g, b)) {
       wbCount += 1;
       sumLinR += srgbToLinear(r);
       sumLinG += srgbToLinear(g);
@@ -2444,17 +3005,17 @@ function preprocessPortraitForBeads(
   let gainR = 1;
   let gainG = 1;
   let gainB = 1;
-  if (opaqueCount > 0 && wbCount / opaqueCount >= 0.15) {
+  if (opaqueCount > 0 && wbCount / opaqueCount >= 0.08) {
     const meanR = sumLinR / wbCount;
     const meanG = sumLinG / wbCount;
     const meanB = sumLinB / wbCount;
     const avg = (meanR + meanG + meanB) / 3;
-    if (avg > 0.02) {
-      const clampG = (v: number) => Math.max(0.88, Math.min(1.14, v));
-      // 温和收敛 65% 到中性灰世界，避免强色光场景过度反偏
-      gainR = clampG(1 + (avg / Math.max(1e-4, meanR) - 1) * 0.65);
-      gainG = clampG(1 + (avg / Math.max(1e-4, meanG) - 1) * 0.65);
-      gainB = clampG(1 + (avg / Math.max(1e-4, meanB) - 1) * 0.65);
+    if (avg > 0.03) {
+      const clampG = (v: number) => Math.max(0.94, Math.min(1.06, v));
+      // 温和收敛 55% 到中性灰世界，避免强色光或单一服饰色过度反偏
+      gainR = clampG(1 + (avg / Math.max(1e-4, meanR) - 1) * 0.55);
+      gainG = clampG(1 + (avg / Math.max(1e-4, meanG) - 1) * 0.55);
+      gainB = clampG(1 + (avg / Math.max(1e-4, meanB) - 1) * 0.55);
     }
   }
 
@@ -2496,13 +3057,17 @@ function preprocessPortraitForBeads(
     lit[i * 3 + 2] = clampChannel(lum + (bb - lum) * satBoost);
   }
 
-  // 步骤 2：5×5 保边双边平滑（sigmaSpace=2.0, sigmaRange=24），抹平噪点同时保护五官边缘
+  // 步骤 2：保边双边平滑（严格跳过 alpha < 24 透明邻居防背景串色；小板缩为 3×3 保护五官）
   const smoothed = new Float32Array(total * 3);
-  const spaceDenom = 2 * 2.0 * 2.0;
-  const rangeDenom = 2 * 24 * 24;
+  const winR = isSmallGrid ? 1 : 2;
+  const winSize = winR * 2 + 1;
+  const spaceSigma = isSmallGrid ? 1.2 : 2.0;
+  const rangeSigma = isSmallGrid ? 16 : 24;
+  const spaceDenom = 2 * spaceSigma * spaceSigma;
+  const rangeDenom = 2 * rangeSigma * rangeSigma;
   const spaceWeights: number[] = [];
-  for (let dy = -2; dy <= 2; dy += 1) {
-    for (let dx = -2; dx <= 2; dx += 1) {
+  for (let dy = -winR; dy <= winR; dy += 1) {
+    for (let dx = -winR; dx <= winR; dx += 1) {
       spaceWeights.push(Math.exp(-(dx * dx + dy * dy) / spaceDenom));
     }
   }
@@ -2525,17 +3090,19 @@ function preprocessPortraitForBeads(
       let gSum = 0;
       let bSum = 0;
       let k = 0;
-      for (let dy = -2; dy <= 2; dy += 1) {
+      for (let dy = -winR; dy <= winR; dy += 1) {
         const ny = y + dy;
         if (ny < 0 || ny >= height) {
-          k += 5;
+          k += winSize;
           continue;
         }
-        for (let dx = -2; dx <= 2; dx += 1) {
+        for (let dx = -winR; dx <= winR; dx += 1) {
           const sw = spaceWeights[k++];
           const nx = x + dx;
           if (nx < 0 || nx >= width) continue;
-          const nIdx = (ny * width + nx) * 3;
+          const nPixel = ny * width + nx;
+          if (data[nPixel * 4 + 3] < 24) continue;
+          const nIdx = nPixel * 3;
           const dr = lit[nIdx] - cr;
           const dg = lit[nIdx + 1] - cg;
           const db = lit[nIdx + 2] - cb;
@@ -2547,13 +3114,13 @@ function preprocessPortraitForBeads(
           bSum += lit[nIdx + 2] * w;
         }
       }
-      smoothed[cIdx] = rSum / wSum;
-      smoothed[cIdx + 1] = gSum / wSum;
-      smoothed[cIdx + 2] = bSum / wSum;
+      smoothed[cIdx] = wSum > 0 ? rSum / wSum : cr;
+      smoothed[cIdx + 1] = wSum > 0 ? gSum / wSum : cg;
+      smoothed[cIdx + 2] = wSum > 0 ? bSum / wSum : cb;
     }
   }
 
-  // 步骤 3：轻量边缘微锐化（0.22）
+  // 步骤 3：轻量边缘微锐化（0.22；邻居透明时回退使用中心像素防止黑/白边缘串色）
   const sharpAmount = 0.22;
   for (let y = 0; y < height; y += 1) {
     for (let x = 0; x < width; x += 1) {
@@ -2561,10 +3128,14 @@ function preprocessPortraitForBeads(
       const p = idx * 4;
       if (data[p + 3] < 24) continue;
       const cIdx = idx * 3;
-      const up = Math.max(0, y - 1) * width + x;
-      const down = Math.min(height - 1, y + 1) * width + x;
-      const left = y * width + Math.max(0, x - 1);
-      const right = y * width + Math.min(width - 1, x + 1);
+      const upRaw = Math.max(0, y - 1) * width + x;
+      const downRaw = Math.min(height - 1, y + 1) * width + x;
+      const leftRaw = y * width + Math.max(0, x - 1);
+      const rightRaw = y * width + Math.min(width - 1, x + 1);
+      const up = data[upRaw * 4 + 3] >= 24 ? upRaw : idx;
+      const down = data[downRaw * 4 + 3] >= 24 ? downRaw : idx;
+      const left = data[leftRaw * 4 + 3] >= 24 ? leftRaw : idx;
+      const right = data[rightRaw * 4 + 3] >= 24 ? rightRaw : idx;
       for (let c = 0; c < 3; c += 1) {
         const blur =
           (smoothed[up * 3 + c] +
@@ -2665,7 +3236,7 @@ function applyControlledFloydSteinberg(
         let bestScore = Number.POSITIVE_INFINITY;
         for (let i = 0; i < candidates.length; i += 1) {
           const cand = candidates[i];
-          let score = deltaE2000(targetLab, cand.lab);
+          let score = portraitSafeDistance(targetLab, cand.lab);
           const dh = hueAngleDiff(refHue, labHueDeg(cand.lab));
           if (dh > 20) {
             score += (dh - 20) * 0.3;
@@ -2680,7 +3251,7 @@ function applyControlledFloydSteinberg(
         const key = (r << 16) | (g << 8) | b;
         let cached = rgbCache.get(key);
         if (!cached) {
-          cached = nearestPaletteColor([r, g, b], candidates);
+          cached = nearestPortraitSafeColor([r, g, b], candidates);
           rgbCache.set(key, cached);
         }
         chosen = cached;

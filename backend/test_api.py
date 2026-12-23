@@ -236,3 +236,135 @@ def test_style_prompt_and_validation(isolated_env):
         assert r_ok.json()["credits_left"] == 1
 
 
+def test_small_board_prompt_applies_to_all_styles():
+    """验证 chibi 始终保持完整二头身坐姿，仅 portrait 小板追加紧凑头肩提示词"""
+    assert "CRITICAL FOR 52x52 MICRO-GRID" not in backend_app.build_style_prompt("chibi", target_size=52)
+    assert "CRITICAL FOR 52x52 MICRO-GRID" not in backend_app.build_style_prompt("chibi", target_size=104)
+    assert "CRITICAL FOR 52x52 MICRO-GRID" in backend_app.build_style_prompt("portrait", target_size=52)
+    assert "CRITICAL FOR 52x52 MICRO-GRID" not in backend_app.build_style_prompt("portrait", target_size=104)
+
+
+def test_remove_bg_defringe_and_zero_credit(isolated_env, monkeypatch, tmp_path):
+    """验证去溢色硬边函数与免费 /api/remove-bg 接口（零扣卡、硬二值 Alpha、清除薄荷绿光晕与底角暗角）"""
+    import numpy as np
+    import bg_removal
+
+    monkeypatch.setenv("BG_PROVIDER", "mock")
+    monkeypatch.setattr(bg_removal, "BG_CACHE_DIR", tmp_path / "bg_cache")
+
+    # 构造合成图：浅蓝背景 + 中心棕色圆(模拟头发) + 外圈 3px 半透明薄荷绿光晕 + 右下角游离浅蓝暗角
+    size = 128
+    rgb = np.full((size, size, 3), (170, 215, 225), dtype=np.uint8)
+    alpha_f = np.zeros((size, size), dtype=np.float32)
+
+    yy, xx = np.ogrid[:size, :size]
+    dist = np.sqrt((xx - 64) ** 2 + (yy - 60) ** 2)
+    # 中心棕色头发核
+    hair_core = dist <= 26
+    rgb[hair_core] = (72, 46, 32)
+    alpha_f[hair_core] = 1.0
+    # 外圈 3px 薄荷绿反光溢色壳层
+    halo_ring = (dist > 26) & (dist <= 30)
+    rgb[halo_ring] = (145, 220, 175)
+    alpha_f[halo_ring] = 0.65
+    # 右下角游离浅蓝暗角碎片（应被底部角落规则剔除）
+    corner_blob = (yy >= size - 20) & (xx >= size - 22)
+    rgb[corner_blob] = (135, 185, 230)
+    alpha_f[corner_blob] = 0.85
+
+    # 1. 直接验证 defringe_and_harden_rgba
+    cleaned = bg_removal.defringe_and_harden_rgba(rgb, alpha_f)
+    assert cleaned.shape == (size, size, 4)
+    unique_alphas = set(np.unique(cleaned[:, :, 3]).tolist())
+    assert unique_alphas.issubset({0, 255})
+    assert unique_alphas == {0, 255}
+
+    fg = cleaned[:, :, 3] == 255
+    green_spill = fg & (
+        cleaned[:, :, 1].astype(np.int16) > cleaned[:, :, 0].astype(np.int16) + 10
+    ) & (cleaned[:, :, 1] > cleaned[:, :, 2])
+    assert int(green_spill.sum()) == 0, "薄荷绿溢色像素应被 100% 净化为内部棕发色"
+    assert int(cleaned[size - 5:, size - 5:, 3].sum()) == 0, "右下角游离暗角应被剔除"
+
+    # 2. 通过 API 验证 /api/remove-bg 零扣卡、缓存命中且输出合法 RGBA 硬边 PNG
+    _, db_tmp = isolated_env
+    out_file = gen_cards.generate_batch(count=1, credits=3, out_dir=str(db_tmp))
+    code = open(out_file, "r", encoding="utf-8").readline().strip()
+
+    buf = io.BytesIO()
+    Image.fromarray(rgb, mode="RGB").save(buf, format="PNG")
+    img_bytes = buf.getvalue()
+
+    with TestClient(backend_app.app) as client:
+        r1 = client.post(
+            "/api/remove-bg",
+            files={"file": ("hair.png", img_bytes, "image/png")},
+        )
+        assert r1.status_code == 200
+        body1 = r1.json()
+        assert body1["provider"] == "mock"
+        assert body1["cached"] is False
+        assert body1["image_base64"].startswith("data:image/png;base64,")
+
+        out_rgba = np.asarray(
+            Image.open(io.BytesIO(base64.b64decode(body1["image_base64"].split(",", 1)[1])))
+        )
+        assert out_rgba.shape[2] == 4
+        assert set(np.unique(out_rgba[:, :, 3]).tolist()).issubset({0, 255})
+        fg_out = out_rgba[:, :, 3] == 255
+        green_out = fg_out & (
+            out_rgba[:, :, 1].astype(np.int16) > out_rgba[:, :, 0].astype(np.int16) + 10
+        ) & (out_rgba[:, :, 1] > out_rgba[:, :, 2])
+        assert int(green_out.sum()) == 0
+
+        # 第二次请求命中 SHA-256 磁盘缓存
+        r2 = client.post(
+            "/api/remove-bg",
+            files={"file": ("hair.png", img_bytes, "image/png")},
+        )
+        assert r2.status_code == 200
+        assert r2.json()["cached"] is True
+
+        # 卡密额度必须保持 3 次不变
+        assert client.get(f"/api/card/{code}").json()["credits_left"] == 3
+
+
+def test_remove_bg_preserves_native_rgba_alpha(isolated_env, monkeypatch, tmp_path):
+    """验证自带透明通道的 RGBA 二次元图片直通保留原始 Alpha 轮廓且不扣卡"""
+    import numpy as np
+    import bg_removal
+
+    monkeypatch.setenv("BG_PROVIDER", "mock")
+    monkeypatch.setattr(bg_removal, "BG_CACHE_DIR", tmp_path / "bg_cache")
+
+    # 构造 100x100 RGBA 图：外圈全透明，中心 40x40 实心色块（故意与底角无关且带内部浅色块）
+    arr = np.zeros((100, 100, 4), dtype=np.uint8)
+    arr[30:70, 30:70] = (120, 180, 210, 255)
+    arr[42:58, 42:58] = (252, 252, 252, 255)
+    expected_alpha = arr[:, :, 3].copy()
+
+    buf = io.BytesIO()
+    Image.fromarray(arr, mode="RGBA").save(buf, format="PNG")
+    rgba_bytes = buf.getvalue()
+
+    _, db_tmp = isolated_env
+    out_file = gen_cards.generate_batch(count=1, credits=2, out_dir=str(db_tmp))
+    code = open(out_file, "r", encoding="utf-8").readline().strip()
+
+    with TestClient(backend_app.app) as client:
+        resp = client.post(
+            "/api/remove-bg",
+            files={"file": ("anime_rgba.png", rgba_bytes, "image/png")},
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["image_base64"].startswith("data:image/png;base64,")
+        out_rgba = np.asarray(
+            Image.open(io.BytesIO(base64.b64decode(body["image_base64"].split(",", 1)[1])))
+        )
+        assert out_rgba.shape == (100, 100, 4)
+        assert np.array_equal(out_rgba[:, :, 3], expected_alpha)
+        assert client.get(f"/api/card/{code}").json()["credits_left"] == 2
+
+
+

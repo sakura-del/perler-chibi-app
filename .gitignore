@@ -9,6 +9,10 @@
 *.db-shm
 xianyu_cards_*.txt
 
+# 本地语义抠图 ONNX 模型与缓存
+backend/.bg_cache/
+backend/.bg_models/
+
 # Python 虚拟环境与缓存
 .venv/
 **/__pycache__/
@@ -34,6 +38,12 @@ tests/real_orders/
 tests/benchmark_report*.html
 tests/benchmark_report*.png
 tests/benchmark_summary.json
+
+# 个人自拍验货与临时对比图（严禁入库）
+tests/user_selfies/
+tests/user_selfie_outputs/
+*selfie*showcase*.png
+**/selfie*.png
 
 # 闲鱼营销套图本地合成产物（可由 scripts/build_xianyu_showcase.py 重新生成）
 xianyu_showcase/

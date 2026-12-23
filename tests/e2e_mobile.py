@@ -58,6 +58,7 @@ def run_e2e() -> None:
         env = os.environ.copy()
         env["DB_PATH"] = str(db_path)
         env["IMAGE_PROVIDER"] = "mock"
+        env["BG_PROVIDER"] = "mock"
         env["VITE_API_TARGET"] = f"http://127.0.0.1:{api_port}"
 
         sys.path.insert(0, str(BACKEND_DIR))
@@ -187,10 +188,12 @@ def run_e2e() -> None:
                 assert page.get_by_test_id("long-image-modal").count() == 0, "未激活卡密不应导出长图"
                 print("[E2E] 未激活卡密：拟真成品免费验货 + 色号遮罩防白嫖拦截验证通过")
 
-                # 测试切换到「1:1 真人写实」自动设为 156×156、关闭镂空、<=48色、开启细腻抖动及 208×208 规格
+                # 测试切换到「1:1 真人写实」自动设为 156×156、禁用 52×52、<=48色、开启细腻抖动及 208×208 规格
                 page.get_by_test_id("scene-realistic").click()
                 page.wait_for_timeout(240)
                 assert "active" in (page.get_by_test_id("board-size-156").get_attribute("class") or "")
+                assert page.get_by_test_id("board-size-52").is_disabled(), "写实模式应禁用 52×52 单板"
+                assert "需104四拼起" in page.get_by_test_id("board-size-52").inner_text()
                 assert page.get_by_test_id("toggle-remove-bg").get_attribute("aria-checked") == "true"
                 assert "active" in (page.get_by_test_id("difficulty-48").get_attribute("class") or "")
                 assert page.get_by_test_id("toggle-dithering").get_attribute("aria-checked") == "true"
@@ -198,10 +201,11 @@ def run_e2e() -> None:
                 page.wait_for_timeout(280)
                 stat_208 = page.get_by_test_id("pattern-stat-badge").inner_text()
                 assert "208" in stat_208, f"208×208 切换未生效: {stat_208}"
-                # 切回 104×104 与动漫模式继续测试镂空与 MARD 色号
+                # 切回 104×104 与动漫模式，确认 52×52 恢复可用
                 page.get_by_test_id("board-size-104").click()
                 page.get_by_test_id("scene-anime").click()
                 page.wait_for_timeout(180)
+                assert not page.get_by_test_id("board-size-52").is_disabled(), "动漫模式应开放 52×52 单板"
 
                 stat_text = page.get_by_test_id("pattern-stat-badge").inner_text()
                 assert "104×" in stat_text, f"默认应按 104 长边出图，实际: {stat_text}"

@@ -119,6 +119,8 @@ export default function App() {
   const [aiLoadingScene, setAiLoadingScene] = useState<'korean' | 'chibi' | null>(null);
   const [previewView, setPreviewView] = useState<'chart' | 'realistic'>('realistic');
   const [activeImageEl, setActiveImageEl] = useState<HTMLImageElement | null>(null);
+  const [cutoutImageEl, setCutoutImageEl] = useState<HTMLImageElement | null>(null);
+  const [bgReady, setBgReady] = useState<boolean>(true);
   const isAiLoading = aiLoadingScene !== null;
 
   // 默认参数：104×104 四拼标准人像 + 标准推荐 ≤24色 + 自动镂空省豆 + MARD 基础实色 221色
@@ -128,6 +130,7 @@ export default function App() {
   const [removeBackground, setRemoveBackground] = useState<boolean>(true);
   const [enableDithering, setEnableDithering] = useState<boolean>(true);
   const [includeSpecialBeads, setIncludeSpecialBeads] = useState<boolean>(false);
+  const [stripBottomCaptionPref, setStripBottomCaptionPref] = useState<boolean | null>(null);
   const [zoomScale, setZoomScale] = useState<number>(100);
 
   // 图纸项目与长图导出弹窗
@@ -140,6 +143,9 @@ export default function App() {
   const cardInputRef = useRef<HTMLInputElement | null>(null);
   // 记录用户在未选图时点击的场景意图，选图完成后自动续接执行
   const pendingSceneRef = useRef<SceneMode | null>(null);
+  // 内存缓存后端语义抠图 RGBA 结果，确保切换镂空开关 0ms 瞬时响应
+  const bgCutoutCacheRef = useRef<Map<string, HTMLImageElement>>(new Map());
+  const bgReqSeqRef = useRef(0);
 
   // 初始化：静默刷新卡密剩余额度 + 从 IndexedDB 恢复上次 AI 底图
   useEffect(() => {
@@ -197,12 +203,26 @@ export default function App() {
     };
   }, [originalPreviewUrl]);
 
+  const effectiveStripCaption =
+    sceneMode === 'anime' ? (stripBottomCaptionPref ?? boardSize <= 64) : false;
+  const isSmallBoardLocked = sceneMode === 'realistic' || sceneMode === 'korean';
+
+  // 遵守像素物理边界：写实与韩系漫改禁用 52×52 单板，切入时自动跳转至 156/104
+  useEffect(() => {
+    if (isSmallBoardLocked && boardSize < 104) {
+      setBoardSize(sceneMode === 'realistic' ? 156 : 104);
+    }
+  }, [isSmallBoardLocked, boardSize, sceneMode]);
+
   // 当底图或本地参数变化时，纯本地实时重算像素图纸（零网络请求）
   useEffect(() => {
     if (!activeImageEl) return;
+    // 语义 ONNX 抠图专供 1:1 真人写实照片；二次元/表情包（含自带透明 PNG 与微信灰底线稿）走原图或前端闭运算抠图，防止 ISNet 挖空白色线稿
+    const sourceForBeads =
+      removeBackground && sceneMode === 'realistic' && cutoutImageEl ? cutoutImageEl : activeImageEl;
     const activePalette = getBrandPalette(brand, { includeSpecialBeads });
     const isRealistic = sceneMode === 'realistic';
-    const result = imageElementToBeads(activeImageEl, {
+    const result = imageElementToBeads(sourceForBeads, {
       width: boardSize,
       maxColors,
       palette: activePalette,
@@ -220,6 +240,9 @@ export default function App() {
       enableDithering: isRealistic && enableDithering,
       ditherStrength: 0.22,
       autoBustCrop: isRealistic,
+      bridgeMode: 'adjacent_only',
+      tightCropToSubject: removeBackground,
+      stripBottomCaption: effectiveStripCaption,
     });
 
     const baseProject = createProject(result.width, result.height, SCENE_LABELS[sceneMode], brand);
@@ -227,6 +250,7 @@ export default function App() {
     setProject(updated);
   }, [
     activeImageEl,
+    cutoutImageEl,
     boardSize,
     brand,
     maxColors,
@@ -234,6 +258,7 @@ export default function App() {
     removeBackground,
     enableDithering,
     includeSpecialBeads,
+    effectiveStripCaption,
   ]);
 
   const usageRows = useMemo(() => summarizeUsage(project), [project]);
@@ -377,8 +402,9 @@ export default function App() {
       const compressedBlob = await compressImageForUpload(fileToSend, 1024);
       const formData = new FormData();
       formData.append('card_code', cardCodeToUse);
+      const effectiveTargetSize = targetScene === 'korean' && boardSize < 104 ? 104 : boardSize;
       formData.append('style', styleToSend);
-      formData.append('target_size', String(boardSize));
+      formData.append('target_size', String(effectiveTargetSize));
       formData.append('file', compressedBlob, 'upload.jpg');
 
       const resp = await fetch('/api/chibi-redraw', {
@@ -416,7 +442,16 @@ export default function App() {
 
       const aiImg = await loadImageFromSrc(payload.image_base64);
       setSceneMode(targetScene);
-      setBoardSize(104);
+      // 保留合理尺寸：korean 锁定 104（若为 52/156/208 自动切至 104）；chibi 保留用户选中的 52 或 104
+      setBoardSize((prev) =>
+        targetScene === 'korean'
+          ? prev < 104 || prev > 104
+            ? 104
+            : prev
+          : prev > 104
+            ? 104
+            : prev,
+      );
       setRemoveBackground(true);
       setMaxColors(targetScene === 'korean' ? 28 : 24);
       setEnableDithering(false);
@@ -450,6 +485,54 @@ export default function App() {
     }
   }
 
+  async function fetchSemanticCutout(file: File) {
+    const cacheKey = `${file.name}:${file.size}:${file.lastModified}`;
+    const cachedEl = bgCutoutCacheRef.current.get(cacheKey);
+    if (cachedEl) {
+      setCutoutImageEl(cachedEl);
+      setBgReady(true);
+      return;
+    }
+
+    const reqId = bgReqSeqRef.current + 1;
+    bgReqSeqRef.current = reqId;
+    setCutoutImageEl(null);
+    setBgReady(false);
+
+    try {
+      const compressed = await compressImageForUpload(file, 1024);
+      const fd = new FormData();
+      fd.append('file', compressed, 'upload.jpg');
+      const resp = await fetch('/api/remove-bg', { method: 'POST', body: fd });
+      if (!resp.ok) {
+        if (bgReqSeqRef.current === reqId) {
+          setCutoutImageEl(null);
+          setBgReady(true);
+        }
+        return;
+      }
+      const payload = (await resp.json()) as { image_base64?: string };
+      if (!payload.image_base64) {
+        if (bgReqSeqRef.current === reqId) {
+          setCutoutImageEl(null);
+          setBgReady(true);
+        }
+        return;
+      }
+      const rgbaImg = await loadImageFromSrc(payload.image_base64);
+      bgCutoutCacheRef.current.set(cacheKey, rgbaImg);
+      if (bgReqSeqRef.current === reqId) {
+        setCutoutImageEl(rgbaImg);
+        setBgReady(true);
+      }
+    } catch {
+      if (bgReqSeqRef.current === reqId) {
+        setCutoutImageEl(null);
+        setBgReady(true);
+      }
+    }
+  }
+
   async function handleFileChange(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
     const pendingIntent = pendingSceneRef.current;
@@ -465,8 +548,11 @@ export default function App() {
       }
       setSelectedFile(file);
       setActiveDemoLabel(null);
+      setStripBottomCaptionPref(null);
       setSourceMeta({ width: img.naturalWidth, height: img.naturalHeight });
       setOriginalPreviewUrl(objectUrl);
+      // 静默异步请求免费语义抠图，同时先以原图 0ms 立即出预览不阻塞 UI
+      void fetchSemanticCutout(file);
 
       // 选图后立即渲染免费本地预览；若未激活卡密，先默认展示拟真圆豆成品验货
       if (!boundCard) {
@@ -515,6 +601,10 @@ export default function App() {
       if (originalPreviewUrl && originalPreviewUrl.startsWith('blob:')) {
         URL.revokeObjectURL(originalPreviewUrl);
       }
+      // 切换免卡密静态演示案例不请求任何后端接口，确保 0 扣次与离线即开
+      bgReqSeqRef.current += 1;
+      setCutoutImageEl(null);
+      setBgReady(true);
       setSelectedFile(null);
       setActiveDemoLabel(demo.fileName);
       setSourceMeta({ width: img.naturalWidth, height: img.naturalHeight });
@@ -885,6 +975,12 @@ export default function App() {
             </button>
           </div>
 
+          {sceneMode === 'realistic' && (
+            <div className="board-hint-banner" data-testid="realistic-scene-hint">
+              提示：真人写实为纯原图直转，建议上传面部光线充足、衣服与背景颜色反差明显的照片；逆光暗脸或白衣白墙建议优先选「AI 韩系漫改」。
+            </div>
+          )}
+
           {cachedAiDataUrl && (
             <button
               type="button"
@@ -966,6 +1062,7 @@ export default function App() {
                   <canvas
                     ref={previewCanvasRef}
                     data-testid="pattern-preview-canvas"
+                    data-bg-ready={bgReady ? '1' : '0'}
                     className={`pattern-canvas ${previewView === 'chart' && isChartLocked ? 'blurred' : ''}`}
                     style={{ width: `${zoomScale}%`, height: 'auto' }}
                   />
@@ -1023,19 +1120,30 @@ export default function App() {
           <div className="param-group">
             <label className="param-label">板子尺寸</label>
             <div className="option-grid-2">
-              {BOARD_OPTIONS.map((opt) => (
-                <button
-                  key={opt.size}
-                  type="button"
-                  data-testid={`board-size-${opt.size}`}
-                  className={`option-btn ${boardSize === opt.size ? 'active' : ''}`}
-                  onClick={() => setBoardSize(opt.size)}
-                >
-                  <strong>{opt.label}</strong>
-                  <span>{opt.desc}</span>
-                </button>
-              ))}
+              {BOARD_OPTIONS.map((opt) => {
+                const locked = opt.size === 52 && isSmallBoardLocked;
+                return (
+                  <button
+                    key={opt.size}
+                    type="button"
+                    data-testid={`board-size-${opt.size}`}
+                    className={`option-btn ${boardSize === opt.size ? 'active' : ''} ${locked ? 'disabled-locked' : ''}`}
+                    disabled={locked}
+                    onClick={() => {
+                      if (!locked) setBoardSize(opt.size);
+                    }}
+                  >
+                    <strong>{opt.label}</strong>
+                    <span>{locked ? '需104四拼起' : opt.desc}</span>
+                  </button>
+                );
+              })}
             </div>
+            {isSmallBoardLocked && (
+              <div className="board-hint-banner" data-testid="small-board-hint">
+                💡 写实与韩系漫改需 104×104 四拼起以保证五官清晰；52×52 单板仅开放给萌系 Q 版与动漫表情包
+              </div>
+            )}
           </div>
 
           <div className="param-group">
@@ -1141,6 +1249,30 @@ export default function App() {
               </button>
             </div>
           </div>
+
+          {sceneMode === 'anime' && (
+            <div className="param-group">
+              <div className="switch-card">
+                <div className="switch-text">
+                  <div className="switch-title">自动裁除底部细碎小字（表情包推荐）</div>
+                  <div className="switch-desc">
+                    52×52 小板默认开启，截断底部无法看清的独立小字条并放大主体角色
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={effectiveStripCaption}
+                  aria-label="自动裁除底部细碎小字"
+                  data-testid="toggle-strip-caption"
+                  className={`switch-pill ${effectiveStripCaption ? 'on' : ''}`}
+                  onClick={() => setStripBottomCaptionPref((prev) => !(prev ?? boardSize <= 64))}
+                >
+                  <span className="switch-knob" />
+                </button>
+              </div>
+            </div>
+          )}
         </section>
 
         <div className="bottom-action-wrap">

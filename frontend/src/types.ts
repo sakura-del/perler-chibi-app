@@ -102,6 +102,12 @@ export type ConvertOptions = {
   mergeDeltaEThreshold?: number;
   /** 自动胸像裁切：基于肤色/主体聚类裁掉多余下部衣物与留白，集中分辨率给五官 */
   autoBustCrop?: boolean;
+  /** 分体组件连接策略：默认仅微贴合距离<=2的邻近块，绝不绘制跨空域白柱 */
+  bridgeMode?: 'none' | 'adjacent_only' | 'white_bridge';
+  /** 是否自动裁除底部与主角色分离的扁平细碎文字条（表情包小板推荐） */
+  stripBottomCaption?: boolean;
+  /** 是否紧贴前景包围盒裁切并回收四周空白边缘以放大有效拼豆分辨率 */
+  tightCropToSubject?: boolean;
 };
 
 export type ConvertResult = {

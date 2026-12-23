@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import io
 import logging
@@ -11,6 +12,8 @@ from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from PIL import Image, ImageFilter, ImageOps
+
+from bg_removal import remove_background_cached
 
 load_dotenv()
 logger = logging.getLogger("perler_api")
@@ -68,10 +71,15 @@ STYLE_PROMPTS: dict[str, str] = {
     ),
 }
 
-SMALL_BOARD_PORTRAIT_ADDENDUM = (
-    "\n6. Small Grid Simplification (52x52 board): Simplify complex overlapping details into bold, high-contrast shapes; "
-    "slightly enlarge heads and eyes (~15% bigger), keep each person's face unobstructed with crisp chunky brows, "
-    "bold simple eyes, and a clear solid lip mark so every face remains unmistakable even at 52x52 resolution."
+SMALL_BOARD_KEYCHAIN_ADDENDUM = (
+    "\n6. CRITICAL FOR 52x52 MICRO-GRID: Frame as a tight big-head avatar / collar-up bust where head(s) occupy "
+    "65%-75% of subject height. Crop right below collar/upper shoulders — DO NOT include hands holding trays/bowls, "
+    "extended selfie arms, or large plain dark lower sweaters. "
+    "Enlarge eyes and pupils with clear white sclera highlights. Interior facial lines (eyebrows, eyelids, nose, lips) "
+    "MUST be thin-to-medium clean shapes (3-5px at 1024px) with wide skin/white spacing (>= 28px gap at 1024px) "
+    "so features NEVER fuse into a solid black mask when downsampled to 52x52. If wearing glasses, draw clean simplified "
+    "frames with huge bright eye space inside and keep eyebrows clearly above the frame. Simplify flower crowns or hair "
+    "accessories into 2-3 bold distinct color blocks."
 )
 
 CHIBI_PROMPT = STYLE_PROMPTS["chibi"]
@@ -174,10 +182,10 @@ def normalize_input_image(raw_bytes: bytes, max_side: int = 1024) -> bytes:
 
 
 def build_style_prompt(style: str, target_size: int = 104) -> str:
-    """根据风格与目标拼豆板尺寸构建提示词（<=64 尺寸叠加头像简化与清晰五官引导）"""
+    """根据风格与目标拼豆板尺寸构建提示词（chibi 始终保持完整二头身坐姿；仅 portrait 小板追加紧凑头肩约束）"""
     base = STYLE_PROMPTS.get(style, CHIBI_PROMPT)
     if style == "portrait" and target_size <= 64:
-        return base + SMALL_BOARD_PORTRAIT_ADDENDUM
+        return base + SMALL_BOARD_KEYCHAIN_ADDENDUM
     return base
 
 
@@ -379,6 +387,43 @@ async def check_card(code: str):
     if not row:
         raise HTTPException(status_code=404, detail="卡密不存在，请检查是否多输了空格")
     return {"code": clean_code, "credits_left": row[0], "total_credits": row[1]}
+
+
+@app.post("/api/remove-bg")
+async def remove_bg(file: UploadFile = File(...)):
+    """零卡密扣次的本地语义抠图 + 边缘去溢色接口（带 SHA-256 原子磁盘缓存）"""
+    raw_bytes = await file.read()
+    if not raw_bytes:
+        raise HTTPException(status_code=400, detail="请上传有效图片文件")
+    if len(raw_bytes) > 10 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="图片体积请控制在 10MB 以内")
+
+    # 快速校验图片是否可解码
+    try:
+        with Image.open(io.BytesIO(raw_bytes)) as im:
+            im.verify()
+    except Exception as exc:
+        raise HTTPException(
+            status_code=400, detail="无法解析上传的图片文件，请换一张 JPG/PNG 重试"
+        ) from exc
+
+    try:
+        png_bytes, provider_name, cached = await asyncio.to_thread(
+            remove_background_cached, raw_bytes
+        )
+    except Exception as exc:
+        logger.exception("语义抠图失败: %s", exc)
+        raise HTTPException(
+            status_code=500, detail="背景抠图服务暂时繁忙，请稍后重试"
+        ) from exc
+
+    return JSONResponse(
+        {
+            "provider": provider_name,
+            "cached": cached,
+            "image_base64": "data:image/png;base64," + base64.b64encode(png_bytes).decode(),
+        }
+    )
 
 
 @app.post("/api/chibi-redraw")

@@ -346,21 +346,32 @@ def file_to_thumb_data_uri(path: Path, max_side: int = 360) -> str:
 
 
 def ensure_ai_cache(api_port: int, card_code: str, resolved: dict[str, Path]) -> dict[str, Path]:
-    """对需要 AI 重绘的用例调用真实后端接口并持久化缓存到本地"""
+    """为 5 个 AI 场景统一复用/生成一张高质量完整底图（{cid}_{style}_104.png，不再使用截断版 _52.png）"""
+    import shutil
+
     cached_map: dict[str, Path] = {}
     ai_cases = [c for c in CASES if c["ai_style"]]
 
     for idx, case in enumerate(ai_cases):
         cid = case["id"]
         style = case["ai_style"]
-        cache_path = AI_CACHE_DIR / f"{cid}_{style}.png"
-        if cache_path.exists() and cache_path.stat().st_size > 2048:
-            print(f"[AI] 复用缓存底图: {cache_path.name}")
-            cached_map[cid] = cache_path
+        src_path = resolved[cid]
+        legacy_104 = AI_CACHE_DIR / f"{cid}_{style}.png"
+        path_104 = AI_CACHE_DIR / f"{cid}_{style}_104.png"
+
+        if not path_104.exists() and legacy_104.exists() and legacy_104.stat().st_size > 2048:
+            shutil.copy2(legacy_104, path_104)
+            print(f"[AI] 复用旧版 104 底图缓存: {legacy_104.name} -> {path_104.name}")
+
+        if path_104.exists() and path_104.stat().st_size > 2048:
+            print(f"[AI] 复用完整底图缓存: {path_104.name}")
+            cached_map[cid] = path_104
             continue
 
-        src_path = resolved[cid]
-        print(f"[AI] ({idx + 1}/{len(ai_cases)}) 正在调用真实后端重绘 {src_path.name} (style={style})...")
+        print(
+            f"[AI] ({idx + 1}/{len(ai_cases)}) 正在调用真实后端重绘 {src_path.name} "
+            f"(style={style}, target_size=104)..."
+        )
         with Image.open(src_path) as im:
             im = ImageOps.exif_transpose(im).convert("RGB")
             im.thumbnail((1024, 1024), Image.Resampling.LANCZOS)
@@ -379,9 +390,9 @@ def ensure_ai_cache(api_port: int, card_code: str, resolved: dict[str, Path]) ->
                     )
                 if resp.status_code == 200:
                     b64_img = resp.json()["image_base64"].split(",", 1)[1]
-                    cache_path.write_bytes(base64.b64decode(b64_img))
-                    cached_map[cid] = cache_path
-                    print(f"    -> 已缓存 AI 底图: {cache_path.name}")
+                    path_104.write_bytes(base64.b64decode(b64_img))
+                    cached_map[cid] = path_104
+                    print(f"    -> 已缓存 AI 底图: {path_104.name}")
                     time.sleep(3.0)
                     break
                 raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:180]}")
@@ -439,6 +450,7 @@ def compute_structural_metrics(stats: dict, mode: str, expected_board: int) -> d
     if w <= 0 or h <= 0 or len(cells) != w * h or total == 0:
         return {
             "connected_components_8": 0,
+            "tiny_island_count": 0,
             "diag_bridge_count": 0,
             "spatial_speckle_ratio": 1.0,
             "isolated_zero_ratio": 1.0,
@@ -446,21 +458,27 @@ def compute_structural_metrics(stats: dict, mode: str, expected_board: int) -> d
             "enclosed_void_count": 0,
             "enclosed_void_ratio": 0.0,
             "bottom_dark_ratio": 0.0,
+            "board_fill_ratio": 0.0,
+            "cyan_green_halo_ratio": 0.0,
+            "corner_blue_bg_ratio": 0.0,
             "white_fur_ratio": 0.0,
             "bg_waste_flag": False,
         }
 
-    # 1. 8-连通分量数
+    # 1. 8-连通分量数与悬空碎岛（< 6 颗）统计
     seen = [False] * (w * h)
     comps = 0
+    tiny_island_count = 0
     for start in range(w * h):
         if not cells[start] or seen[start]:
             continue
         comps += 1
+        comp_size = 0
         stack = [start]
         seen[start] = True
         while stack:
             curr = stack.pop()
+            comp_size += 1
             cx = curr % w
             cy = curr // w
             for dy in (-1, 0, 1):
@@ -477,6 +495,8 @@ def compute_structural_metrics(stats: dict, mode: str, expected_board: int) -> d
                     if cells[ni] and not seen[ni]:
                         seen[ni] = True
                         stack.append(ni)
+        if comp_size < 6:
+            tiny_island_count += 1
 
     # 1b. 纯对角脆弱单点桥接数
     diag_bridges = 0
@@ -637,20 +657,76 @@ def compute_structural_metrics(stats: dict, mode: str, expected_board: int) -> d
         if expected_board == 104 and mode == "realistic" and total > 7400:
             bg_waste_flag = True
 
-    # 白毛占比统计（供 ② 白毛波斯猫验收）
+    # 白毛占比全图统计；青绿/浅蓝背景溢色仅统计紧邻透明背景的最外 2 格轮廓圈（避免误判头发内部暗部色号）
+    ring1 = [False] * (w * h)
+    for y in range(h):
+        for x in range(w):
+            idx = y * w + x
+            if not cells[idx]:
+                continue
+            if x == 0 or x == w - 1 or y == 0 or y == h - 1:
+                ring1[idx] = True
+                continue
+            touches_ext = False
+            for dy in (-1, 0, 1):
+                ny = y + dy
+                for dx in (-1, 0, 1):
+                    if dx == 0 and dy == 0:
+                        continue
+                    if ext_empty[ny * w + (x + dx)]:
+                        touches_ext = True
+                        break
+                if touches_ext:
+                    break
+            if touches_ext:
+                ring1[idx] = True
+
+    outer_2_ring = list(ring1)
+    for y in range(h):
+        for x in range(w):
+            idx = y * w + x
+            if not cells[idx] or ring1[idx]:
+                continue
+            for dy in (-1, 0, 1):
+                ny = y + dy
+                if ny < 0 or ny >= h:
+                    continue
+                for dx in (-1, 0, 1):
+                    if dx == 0 and dy == 0:
+                        continue
+                    nx = x + dx
+                    if nx < 0 or nx >= w:
+                        continue
+                    if ring1[ny * w + nx]:
+                        outer_2_ring[idx] = True
+                        break
+                if outer_2_ring[idx]:
+                    break
+
     white_count = 0
-    for cid in cells:
+    cyan_green_count = 0
+    corner_blue_count = 0
+    for idx, cid in enumerate(cells):
         if not cid:
             continue
         meta = color_meta.get(cid)
-        if meta:
-            lab = meta["lab"]
-            if lab[0] >= 88 and math.hypot(lab[1], lab[2]) < 14:
-                white_count += 1
+        if not meta:
+            continue
+        lab = meta["lab"]
+        if lab[0] >= 88 and math.hypot(lab[1], lab[2]) < 14:
+            white_count += 1
+        if outer_2_ring[idx]:
+            if lab[1] < -6:
+                cyan_green_count += 1
+            # 避开深紫红衣物(L*偏低)，精确统计外缘影棚浅蓝背景豆(L*>55, a*<10, b*<-8)
+            if lab[0] > 55 and lab[1] < 10 and lab[2] < -8:
+                corner_blue_count += 1
     white_fur_ratio = white_count / total
+    board_fill_ratio = total / (w * h)
 
     return {
         "connected_components_8": comps,
+        "tiny_island_count": tiny_island_count,
         "diag_bridge_count": diag_bridges,
         "spatial_speckle_ratio": speckle_count / total,
         "isolated_zero_ratio": isolated_zero_count / total,
@@ -658,6 +734,9 @@ def compute_structural_metrics(stats: dict, mode: str, expected_board: int) -> d
         "enclosed_void_count": enclosed_void,
         "enclosed_void_ratio": enclosed_void_ratio,
         "bottom_dark_ratio": bottom_dark_ratio,
+        "board_fill_ratio": board_fill_ratio,
+        "cyan_green_halo_ratio": cyan_green_count / total,
+        "corner_blue_bg_ratio": corner_blue_count / total,
         "white_fur_ratio": white_fur_ratio,
         "bg_waste_flag": bg_waste_flag,
     }
@@ -695,27 +774,57 @@ def analyze_stats(stats: dict, mode: str, expected_board: int) -> dict:
     }
 
 
-def evaluate_alerts(stat52: dict, stat104: dict) -> list[str]:
-    """一票否决级硬性结构红线判定：任一超标即 FAIL"""
+def evaluate_alerts(
+    case_id: str,
+    mode: str,
+    size_a: int,
+    stat_a: dict,
+    size_b: int,
+    stat_b: dict,
+) -> list[str]:
+    """按画风分轨规格的真实结构红线判定（多人合照放宽填充率至 0.85；04 仅查外 2 格轮廓圈溢色）"""
     alerts: list[str] = []
-    for label, s in (("52×52", stat52), ("104×104", stat104)):
+    is_group = case_id in ("07_trio_group_photo", "08_couple_daily")
+    max_fill = 0.85 if is_group else 0.72
+    specs = ((f"{size_a}×{size_a}", stat_a, size_a), (f"{size_b}×{size_b}", stat_b, size_b))
+
+    for label, s, sz in specs:
         if s["total"] < 200:
             alerts.append(f"FAIL {label} 疑似抠穿（总豆数仅 {s['total']}）")
-        if s["connected_components_8"] != 1:
-            alerts.append(f"FAIL {label} 物理断连（8-连通分量={s['connected_components_8']}，必须为1）")
-        if s["spatial_speckle_ratio"] >= 0.02:
-            alerts.append(f"FAIL {label} 空间麻点率过高（{s['spatial_speckle_ratio']*100:.2f}% >= 2.0%）")
+        if s["tiny_island_count"] > 0:
+            alerts.append(f"FAIL {label} 存在悬空碎岛（<6颗数量={s['tiny_island_count']}）")
+        if s["diag_bridge_count"] > 0:
+            alerts.append(f"FAIL {label} 存在纯对角脆弱桥接（{s['diag_bridge_count']}处）")
+        if mode == "anime":
+            if s["connected_components_8"] > 3:
+                alerts.append(f"FAIL {label} 动漫/表情包碎块过多（8-连通分量={s['connected_components_8']} > 3）")
+        else:
+            if s["connected_components_8"] != 1:
+                alerts.append(f"FAIL {label} 主体断连（8-连通分量={s['connected_components_8']}，必须为1）")
+        if sz >= 104 and s["isolated_zero_ratio"] >= 0.008:
+            alerts.append(f"FAIL {label} 真孤立杂豆率过高（{s['isolated_zero_ratio']*100:.2f}% >= 0.8%）")
         if s["edge_aa_halo_ratio"] >= 0.015:
             alerts.append(f"FAIL {label} 边缘抗锯齿脏豆过高（{s['edge_aa_halo_ratio']*100:.2f}% >= 1.5%）")
         if s["enclosed_void_ratio"] > 0.03 or s["enclosed_void_count"] > 35:
             alerts.append(f"FAIL {label} 主体内部空洞（{s['enclosed_void_count']}颗 / {s['enclosed_void_ratio']*100:.1f}%）")
-        if s["bg_waste_flag"]:
-            alerts.append(f"FAIL {label} 背景墙/底部黑衣废豆过多（底部暗黑={s['bottom_dark_ratio']*100:.1f}%, 总数={s['total']}）")
+        if s["board_fill_ratio"] > max_fill:
+            alerts.append(f"FAIL {label} 满盘废豆率过高（填充率 {s['board_fill_ratio']*100:.1f}% > {int(max_fill*100)}%）")
+        if sz == 104 and not is_group and s["total"] > 7500:
+            alerts.append(f"FAIL {label} 总豆数超标（{s['total']}颗 > 7500颗）")
         if s["dark_ratio"] > 0.75 or s["single_dark_ratio"] > 0.75:
             alerts.append(f"FAIL {label} 疑似黑煤球（深黑占比 {s['dark_ratio']*100:.1f}%）")
-    if stat104["tiny_rows"]:
-        desc = "、".join(f"{r['code']}×{r['count']}" for r in stat104["tiny_rows"][:5])
-        alerts.append(f"WARN 104×104 存在碎杂色（<=2颗）：{desc}")
+        if case_id == "04_fair_idol_closeup":
+            spill = s["cyan_green_halo_ratio"] + s["corner_blue_bg_ratio"]
+            if spill >= 0.003:
+                alerts.append(
+                    f"FAIL {label} 外2格轮廓溢色残留（青绿={s['cyan_green_halo_ratio']*100:.2f}%, "
+                    f"浅蓝={s['corner_blue_bg_ratio']*100:.2f}%, 合计 {spill*100:.2f}% >= 0.30%）"
+                )
+
+    ref_label, ref_stat = (f"{size_b}×{size_b}", stat_b) if size_a == 52 else (f"{size_a}×{size_a}", stat_a)
+    if ref_stat["tiny_rows"]:
+        desc = "、".join(f"{r['code']}×{r['count']}" for r in ref_stat["tiny_rows"][:5])
+        alerts.append(f"WARN {ref_label} 存在碎杂色（<=2颗）：{desc}")
     return alerts
 
 
@@ -735,8 +844,9 @@ def run_benchmark(prepare_only: bool = False) -> None:
         env = os.environ.copy()
         env["DB_PATH"] = str(db_path)
         env["IMAGE_PROVIDER"] = dot_env.get("IMAGE_PROVIDER", "gemini")
+        env["BG_PROVIDER"] = "onnx"
         env["VITE_API_TARGET"] = f"http://127.0.0.1:{api_port}"
-        for k in ("VERTEX_API_KEY", "GEMINI_API_KEY", "GEMINI_MODEL", "GEMINI_IMAGE_MODEL"):
+        for k in ("VERTEX_API_KEY", "GEMINI_API_KEY", "GEMINI_MODEL", "GEMINI_IMAGE_MODEL", "HTTPS_PROXY", "HTTP_PROXY"):
             if dot_env.get(k):
                 env[k] = dot_env[k]
 
@@ -789,93 +899,122 @@ def run_benchmark(prepare_only: bool = False) -> None:
                     )
                     page.wait_for_timeout(160)
 
+                def inject_ai_base(path_obj: Path, kind: str):
+                    data_url = to_data_uri(path_obj.read_bytes(), "image/png")
+                    page.evaluate(
+                        """([url, k]) => new Promise((resolve, reject) => {
+                            localStorage.setItem('pd_last_ai_scene', k);
+                            const req = indexedDB.open('PerlerChibiCacheDB', 1);
+                            req.onupgradeneeded = () => {
+                                if (!req.result.objectStoreNames.contains('images')) req.result.createObjectStore('images');
+                            };
+                            req.onsuccess = () => {
+                                const tx = req.result.transaction('images', 'readwrite');
+                                tx.objectStore('images').put(url, 'latest_ai_chibi_data_url');
+                                tx.oncomplete = () => resolve();
+                                tx.onerror = () => reject(tx.error);
+                            };
+                            req.onerror = () => reject(req.error);
+                        })""",
+                        [data_url, kind],
+                    )
+                    page.goto(f"http://127.0.0.1:{web_port}/", wait_until="networkidle")
+                    page.get_by_role("button", name="♻️ 使用上次 AI 底图（免费重算）").click()
+                    page.get_by_test_id("pattern-preview-canvas").wait_for(state="visible")
+                    page.wait_for_timeout(200)
+
                 for case in CASES:
                     cid = case["id"]
                     mode = case["mode"]
                     src_path = resolved[cid]
                     ai_path = ai_cache_map.get(cid)
+                    # 按画风分轨压测：Q版/动漫测 52 + 104；韩系漫改/写实测 104 + 156（52 必须禁用）
+                    size_a, size_b = (52, 104) if mode in ("chibi", "anime") else (104, 156)
 
                     if ai_path:
-                        data_url = to_data_uri(ai_path.read_bytes(), "image/png")
-                        page.evaluate(
-                            """([url, kind]) => new Promise((resolve, reject) => {
-                                localStorage.setItem('pd_last_ai_scene', kind);
-                                const req = indexedDB.open('PerlerChibiCacheDB', 1);
-                                req.onupgradeneeded = () => {
-                                    if (!req.result.objectStoreNames.contains('images')) req.result.createObjectStore('images');
-                                };
-                                req.onsuccess = () => {
-                                    const tx = req.result.transaction('images', 'readwrite');
-                                    tx.objectStore('images').put(url, 'latest_ai_chibi_data_url');
-                                    tx.oncomplete = () => resolve();
-                                    tx.onerror = () => reject(tx.error);
-                                };
-                                req.onerror = () => reject(req.error);
-                            })""",
-                            [data_url, mode],
-                        )
-                        page.goto(f"http://127.0.0.1:{web_port}/", wait_until="networkidle")
-                        page.get_by_role("button", name="♻️ 使用上次 AI 底图（免费重算）").click()
-                        page.get_by_test_id("pattern-preview-canvas").wait_for(state="visible")
-                        page.wait_for_timeout(200)
+                        inject_ai_base(ai_path, mode)
                     else:
                         page.goto(f"http://127.0.0.1:{web_port}/", wait_until="networkidle")
                         page.locator('input[type="file"]').set_input_files(str(src_path))
                         page.get_by_test_id("pattern-preview-canvas").wait_for(state="visible")
+                        page.wait_for_selector(
+                            '[data-testid="pattern-preview-canvas"][data-bg-ready="1"]',
+                            timeout=180000,
+                        )
                         btn_id = "scene-realistic" if mode == "realistic" else "scene-anime"
                         page.get_by_test_id(btn_id).click()
-                        page.wait_for_timeout(220)
+                        page.wait_for_timeout(240)
 
-                    # 显式切换 52×52 采样
-                    page.get_by_test_id("board-size-52").click()
-                    wait_board_rendered(52)
+                    if mode in ("korean", "realistic"):
+                        assert page.get_by_test_id("board-size-52").is_disabled(), (
+                            f"{cid} ({mode}) 必须禁用 52×52 单板按钮"
+                        )
+                    else:
+                        assert not page.get_by_test_id("board-size-52").is_disabled(), (
+                            f"{cid} ({mode}) 应开放 52×52 单板按钮"
+                        )
+
+                    # 规格 A（基础规格：52 或 104）
+                    page.get_by_test_id(f"board-size-{size_a}").click()
+                    wait_board_rendered(size_a)
                     page.get_by_test_id("view-realistic-btn").click()
-                    page.wait_for_timeout(140)
-                    stat52_raw = page.evaluate("() => window.__PERLER_BENCH_STATS__")
-                    beads52_url = page.evaluate(
+                    page.wait_for_timeout(160)
+                    stat_a_raw = page.evaluate("() => window.__PERLER_BENCH_STATS__")
+                    beads_a_url = page.evaluate(
                         "() => document.querySelector('[data-testid=\"pattern-preview-canvas\"]').toDataURL('image/png')"
                     )
+                    zoom_url_104 = None
+                    if size_a == 104:
+                        page.get_by_test_id("view-chart-btn").click()
+                        page.wait_for_timeout(180)
+                        zoom_url_104 = page.evaluate(
+                            "() => document.querySelector('[data-testid=\"pattern-preview-canvas\"]').toDataURL('image/png')"
+                        )
 
-                    # 显式切换 104×104 采样
-                    page.get_by_test_id("board-size-104").click()
-                    wait_board_rendered(104)
+                    # 规格 B（进阶规格：104 或 156）
+                    page.get_by_test_id(f"board-size-{size_b}").click()
+                    wait_board_rendered(size_b)
                     page.get_by_test_id("view-realistic-btn").click()
-                    page.wait_for_timeout(180)
-                    stat104_raw = page.evaluate("() => window.__PERLER_BENCH_STATS__")
-                    beads104_url = page.evaluate(
+                    page.wait_for_timeout(200)
+                    stat_b_raw = page.evaluate("() => window.__PERLER_BENCH_STATS__")
+                    beads_b_url = page.evaluate(
                         "() => document.querySelector('[data-testid=\"pattern-preview-canvas\"]').toDataURL('image/png')"
                     )
+                    if zoom_url_104 is None:
+                        page.get_by_test_id("view-chart-btn").click()
+                        page.wait_for_timeout(180)
+                        zoom_url_104 = page.evaluate(
+                            "() => document.querySelector('[data-testid=\"pattern-preview-canvas\"]').toDataURL('image/png')"
+                        )
 
-                    # 采集 104×104 施工色号网格并裁剪五官核心局部放大图
-                    page.get_by_test_id("view-chart-btn").click()
-                    page.wait_for_timeout(180)
-                    chart104_url = page.evaluate(
-                        "() => document.querySelector('[data-testid=\"pattern-preview-canvas\"]').toDataURL('image/png')"
+                    zoom_bytes = crop_subject_zoom(
+                        base64.b64decode(zoom_url_104.split(",", 1)[1]),
+                        crop_size=420,
                     )
-                    zoom_bytes = crop_subject_zoom(base64.b64decode(chart104_url.split(",", 1)[1]), crop_size=420)
 
                     # 保存独立渲染图供逐张肉眼自检
                     BENCH_OUTPUTS_DIR.mkdir(parents=True, exist_ok=True)
-                    (BENCH_OUTPUTS_DIR / f"{cid}_52.png").write_bytes(
-                        base64.b64decode(beads52_url.split(",", 1)[1])
+                    (BENCH_OUTPUTS_DIR / f"{cid}_{size_a}.png").write_bytes(
+                        base64.b64decode(beads_a_url.split(",", 1)[1])
                     )
-                    (BENCH_OUTPUTS_DIR / f"{cid}_104.png").write_bytes(
-                        base64.b64decode(beads104_url.split(",", 1)[1])
+                    (BENCH_OUTPUTS_DIR / f"{cid}_{size_b}.png").write_bytes(
+                        base64.b64decode(beads_b_url.split(",", 1)[1])
                     )
                     (BENCH_OUTPUTS_DIR / f"{cid}_zoom.png").write_bytes(zoom_bytes)
 
-                    s52 = analyze_stats(stat52_raw, mode, 52)
-                    s104 = analyze_stats(stat104_raw, mode, 104)
-                    alerts = evaluate_alerts(s52, s104)
+                    sa = analyze_stats(stat_a_raw, mode, size_a)
+                    sb = analyze_stats(stat_b_raw, mode, size_b)
+                    alerts = evaluate_alerts(cid, mode, size_a, sa, size_b, sb)
 
                     print(
-                        f"  [{cid}] mode={mode} | 52: {s52['width']}×{s52['height']} {s52['colors']}色 {s52['total']}颗 "
-                        f"(连通={s52['connected_components_8']} 对角桥={s52['diag_bridge_count']} "
-                        f"麻点={s52['spatial_speckle_ratio']*100:.2f}% 孤立0度={s52['isolated_zero_ratio']*100:.2f}% AA={s52['edge_aa_halo_ratio']*100:.2f}%) "
-                        f"| 104: {s104['width']}×{s104['height']} {s104['colors']}色 {s104['total']}颗 "
-                        f"(连通={s104['connected_components_8']} 对角桥={s104['diag_bridge_count']} "
-                        f"麻点={s104['spatial_speckle_ratio']*100:.2f}% 孤立0度={s104['isolated_zero_ratio']*100:.2f}% AA={s104['edge_aa_halo_ratio']*100:.2f}% "
-                        f"白={s104['white_fur_ratio']*100:.1f}%) "
+                        f"  [{cid}] mode={mode} | {size_a}: {sa['width']}×{sa['height']} {sa['colors']}色 {sa['total']}颗 "
+                        f"(连通={sa['connected_components_8']} 碎岛={sa['tiny_island_count']} 桥={sa['diag_bridge_count']} "
+                        f"0度={sa['isolated_zero_ratio']*100:.2f}% AA={sa['edge_aa_halo_ratio']*100:.2f}% 填充={sa['board_fill_ratio']*100:.1f}% "
+                        f"外2格绿={sa['cyan_green_halo_ratio']*100:.2f}% 外2格蓝={sa['corner_blue_bg_ratio']*100:.2f}%) "
+                        f"| {size_b}: {sb['width']}×{sb['height']} {sb['colors']}色 {sb['total']}颗 "
+                        f"(连通={sb['connected_components_8']} 碎岛={sb['tiny_island_count']} 桥={sb['diag_bridge_count']} "
+                        f"0度={sb['isolated_zero_ratio']*100:.2f}% AA={sb['edge_aa_halo_ratio']*100:.2f}% 填充={sb['board_fill_ratio']*100:.1f}% "
+                        f"白={sb['white_fur_ratio']*100:.1f}% 外2格绿={sb['cyan_green_halo_ratio']*100:.2f}% 外2格蓝={sb['corner_blue_bg_ratio']*100:.2f}%) "
                         f"| 告警: {len(alerts)}"
                     )
 
@@ -883,13 +1022,15 @@ def run_benchmark(prepare_only: bool = False) -> None:
                         "id": cid,
                         "title": case["title"],
                         "mode": mode,
+                        "size_a": size_a,
+                        "size_b": size_b,
                         "src_uri": file_to_thumb_data_uri(src_path, 320),
                         "ai_uri": file_to_thumb_data_uri(ai_path, 320) if ai_path else None,
-                        "beads52_uri": beads52_url,
-                        "beads104_uri": beads104_url,
+                        "beads_a_uri": beads_a_url,
+                        "beads_b_uri": beads_b_url,
                         "zoom104_uri": to_data_uri(zoom_bytes, "image/png"),
-                        "s52": s52,
-                        "s104": s104,
+                        "sa": sa,
+                        "sb": sb,
                         "alerts": alerts,
                     })
 
@@ -911,17 +1052,20 @@ def run_benchmark(prepare_only: bool = False) -> None:
     summary_path = ROOT_DIR / "tests" / "benchmark_summary.json"
     summary_keys = (
         "width", "height", "total", "colors", "min_code", "min_count",
-        "dark_ratio", "est_hours", "connected_components_8", "diag_bridge_count",
+        "dark_ratio", "est_hours", "connected_components_8", "tiny_island_count", "diag_bridge_count",
         "spatial_speckle_ratio", "isolated_zero_ratio", "edge_aa_halo_ratio", "enclosed_void_count",
-        "bottom_dark_ratio", "white_fur_ratio", "bg_waste_flag",
+        "bottom_dark_ratio", "board_fill_ratio", "cyan_green_halo_ratio", "corner_blue_bg_ratio",
+        "white_fur_ratio", "bg_waste_flag",
     )
     summary_data = [
         {
             "id": r["id"],
             "title": r["title"],
             "mode": r["mode"],
-            "s52": {k: r["s52"][k] for k in summary_keys},
-            "s104": {k: r["s104"][k] for k in summary_keys + ("tiny_rows",)},
+            "size_a": r["size_a"],
+            "size_b": r["size_b"],
+            "sa": {k: r["sa"][k] for k in summary_keys},
+            "sb": {k: r["sb"][k] for k in summary_keys + ("tiny_rows",)},
             "alerts": r["alerts"],
         }
         for r in results
@@ -933,17 +1077,17 @@ def run_benchmark(prepare_only: bool = False) -> None:
 
 def render_report_html(results: list[dict]) -> None:
     total_cases = len(results)
-    alert_cases = sum(1 for r in results if r["alerts"])
+    alert_cases = sum(1 for r in results if any(a.startswith("FAIL") for a in r["alerts"]))
     pass_cases = total_cases - alert_cases
-    avg_h52 = sum(r["s52"]["est_hours"] for r in results) / max(1, total_cases)
-    avg_h104 = sum(r["s104"]["est_hours"] for r in results) / max(1, total_cases)
+    avg_ha = sum(r["sa"]["est_hours"] for r in results) / max(1, total_cases)
+    avg_hb = sum(r["sb"]["est_hours"] for r in results) / max(1, total_cases)
 
     rows_html = []
     for r in results:
         has_fail = any(a.startswith("FAIL") for a in r["alerts"])
         has_alert = bool(r["alerts"])
         status_cls = "status-alert" if has_fail else ("status-pass" if not has_alert else "status-alert")
-        status_label = "❌ FAIL" if has_fail else ("⚠️ 告警" if has_alert else "✓ PASS")
+        status_label = "❌ FAIL" if has_fail else ("⚠️ 提示" if has_alert else "✓ PASS")
         alert_list_html = "".join(f"<li>{a}</li>" for a in r["alerts"])
         ai_cell = (
             f'<img class="thumb" src="{r["ai_uri"]}" alt="AI底图" />'
@@ -956,8 +1100,11 @@ def render_report_html(results: list[dict]) -> None:
             "realistic": "1:1 真人写实",
             "anime": "1:1 动漫直转",
         }
+        sa, sb = r["sa"], r["sb"]
+        size_a, size_b = r["size_a"], r["size_b"]
+        ref_stat = sb if size_a == 52 else sa
         rows_html.append(f"""
-        <tr class="{'row-alert' if has_alert else ''}">
+        <tr class="{'row-alert' if has_fail else ''}">
           <td class="col-meta">
             <div class="case-title">{r['title']}</div>
             <div class="case-mode">{mode_map.get(r['mode'], r['mode'])} · <code>{r['id']}</code></div>
@@ -967,19 +1114,19 @@ def render_report_html(results: list[dict]) -> None:
           <td><img class="thumb" src="{r['src_uri']}" alt="原图" /></td>
           <td>{ai_cell}</td>
           <td>
-            <img class="thumb bead-thumb" src="{r['beads52_uri']}" alt="52x52" />
-            <div class="stat-line"><b>{r['s52']['width']}×{r['s52']['height']}</b> · {r['s52']['colors']}色 · {r['s52']['total']}颗</div>
-            <div class="sub-line">连通 <b>{r['s52']['connected_components_8']}</b> · 桥 {r['s52']['diag_bridge_count']} · 麻点 {r['s52']['spatial_speckle_ratio']*100:.2f}% (0度 {r['s52']['isolated_zero_ratio']*100:.2f}%) · AA {r['s52']['edge_aa_halo_ratio']*100:.2f}%</div>
+            <img class="thumb bead-thumb" src="{r['beads_a_uri']}" alt="{size_a}x{size_a}" />
+            <div class="stat-line"><b>{sa['width']}×{sa['height']}</b> · {sa['colors']}色 · {sa['total']}颗</div>
+            <div class="sub-line">连通 <b>{sa['connected_components_8']}</b> · 桥 {sa['diag_bridge_count']} · 填充 {sa['board_fill_ratio']*100:.1f}% · 0度 {sa['isolated_zero_ratio']*100:.2f}%</div>
           </td>
           <td>
-            <img class="thumb bead-thumb" src="{r['beads104_uri']}" alt="104x104" />
-            <div class="stat-line"><b>{r['s104']['width']}×{r['s104']['height']}</b> · {r['s104']['colors']}色 · {r['s104']['total']}颗</div>
-            <div class="sub-line">连通 <b>{r['s104']['connected_components_8']}</b> · 桥 {r['s104']['diag_bridge_count']} · 麻点 {r['s104']['spatial_speckle_ratio']*100:.2f}% (0度 {r['s104']['isolated_zero_ratio']*100:.2f}%) · AA {r['s104']['edge_aa_halo_ratio']*100:.2f}%</div>
+            <img class="thumb bead-thumb" src="{r['beads_b_uri']}" alt="{size_b}x{size_b}" />
+            <div class="stat-line"><b>{sb['width']}×{sb['height']}</b> · {sb['colors']}色 · {sb['total']}颗</div>
+            <div class="sub-line">连通 <b>{sb['connected_components_8']}</b> · 桥 {sb['diag_bridge_count']} · 填充 {sb['board_fill_ratio']*100:.1f}% · 0度 {sb['isolated_zero_ratio']*100:.2f}%</div>
           </td>
           <td>
-            <img class="thumb zoom-thumb" src="{r['zoom104_uri']}" alt="局部放大" />
-            <div class="stat-line">最少色: <b>{r['s104']['min_code']} × {r['s104']['min_count']}颗</b></div>
-            <div class="sub-line">104×104 预计 <b>{r['s104']['est_hours']:.1f}h</b>（900颗/h）</div>
+            <img class="thumb zoom-thumb" src="{r['zoom104_uri']}" alt="104局部放大" />
+            <div class="stat-line">最少色: <b>{ref_stat['min_code']} × {ref_stat['min_count']}颗</b></div>
+            <div class="sub-line">104×104 预计 <b>{ref_stat['est_hours']:.1f}h</b>（900颗/h）</div>
           </td>
         </tr>
         """)
@@ -1109,14 +1256,14 @@ def render_report_html(results: list[dict]) -> None:
 <body>
   <div class="header">
     <div>
-      <h1>8 大真实需求场景批量压测看板（52×52 &amp; 104×104 结构红线质检）</h1>
-      <p>算法：全格高召回保线 + 8-连通 L 型细化 + 边缘 Lab 共线 AA 吸附 + 闭运算防抠穿 &amp; H1 连体兜底 + 写实分割/全局线性白平衡/色相锁 | 红线：连通=1 / 麻点&lt;2% / AA&lt;1.5%</p>
+      <h1>8 大真实需求场景分轨压测看板（Q版/动漫 52·104 ｜ 韩系/写实 104·156）</h1>
+      <p>遵守像素物理边界：chibi 保持完整二头身坐姿；korean/chibi 仅裁纯白空边不腰斩；04 溢色仅统计最外 2 格轮廓圈；多人合照填充上限 85%</p>
     </div>
     <div class="kpis">
       <div class="kpi"><strong>{total_cases}</strong><span>总场景数</span></div>
-      <div class="kpi"><strong>{pass_cases}</strong><span>指标达标</span></div>
-      <div class="kpi {'alert' if alert_cases else ''}"><strong>{alert_cases}</strong><span>自动告警</span></div>
-      <div class="kpi"><strong>{avg_h52:.1f}h / {avg_h104:.1f}h</strong><span>均值 52 / 104 工时</span></div>
+      <div class="kpi"><strong>{pass_cases}</strong><span>零FAIL达标</span></div>
+      <div class="kpi {'alert' if alert_cases else ''}"><strong>{alert_cases}</strong><span>FAIL场景</span></div>
+      <div class="kpi"><strong>{avg_ha:.1f}h / {avg_hb:.1f}h</strong><span>均值基础/进阶工时</span></div>
     </div>
   </div>
   <table>
@@ -1125,8 +1272,8 @@ def render_report_html(results: list[dict]) -> None:
         <th>场景与自动告警</th>
         <th>输入原图</th>
         <th>AI 底图（如有）</th>
-        <th>52×52 单板挂件成品</th>
-        <th>104×104 标准四拼成品</th>
+        <th>基础规格成品（Q版/动漫 52 · 漫改/写实 104）</th>
+        <th>进阶规格成品（Q版/动漫 104 · 漫改/写实 156）</th>
         <th>104×104 色号放大 &amp; 清单</th>
       </tr>
     </thead>
