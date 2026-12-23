@@ -100,7 +100,13 @@ def test_redraw_credit_deduction_rollback_and_exhaustion(isolated_env, monkeypat
 
         # 3. 模拟下游模型抛出 RuntimeError，验证返回 502 且额度自动回滚保持为 1
         class FailingProvider(backend_app.ImageEditProvider):
-            async def to_chibi_png(self, png_bytes: bytes) -> bytes:
+            async def to_chibi_png(
+                self,
+                png_bytes: bytes,
+                style: str = "chibi",
+                target_size: int = 104,
+                subject_type: str = "auto",
+            ) -> bytes:
                 raise RuntimeError("模拟模型超时或内容安全拦截")
 
         monkeypatch.setattr(
@@ -236,12 +242,45 @@ def test_style_prompt_and_validation(isolated_env):
         assert r_ok.json()["credits_left"] == 1
 
 
-def test_small_board_prompt_applies_to_all_styles():
-    """验证 chibi 始终保持完整二头身坐姿，仅 portrait 小板追加紧凑头肩提示词"""
-    assert "CRITICAL FOR 52x52 MICRO-GRID" not in backend_app.build_style_prompt("chibi", target_size=52)
-    assert "CRITICAL FOR 52x52 MICRO-GRID" not in backend_app.build_style_prompt("chibi", target_size=104)
+def test_small_board_prompt_applies_to_all_styles(isolated_env):
+    """验证 chibi 52 板走大头挂件约束（78/104 保持二头身）、subject_type 专项注入与非法值校验"""
+    assert "CRITICAL FOR 52x52 KEYCHAIN GRID" in backend_app.build_style_prompt("chibi", target_size=52)
+    assert "CRITICAL FOR 52x52 KEYCHAIN GRID" not in backend_app.build_style_prompt("chibi", target_size=78)
+    assert "CRITICAL FOR 52x52 KEYCHAIN GRID" not in backend_app.build_style_prompt("chibi", target_size=104)
     assert "CRITICAL FOR 52x52 MICRO-GRID" in backend_app.build_style_prompt("portrait", target_size=52)
     assert "CRITICAL FOR 52x52 MICRO-GRID" not in backend_app.build_style_prompt("portrait", target_size=104)
+    assert "PET SUBJECT PRIORITY" in backend_app.build_style_prompt("chibi", target_size=78, subject_type="pet")
+    assert "COUPLE / TWO-PERSON FRAMING" in backend_app.build_style_prompt("portrait", target_size=104, subject_type="couple")
+
+    _, tmp_path = isolated_env
+    out_file = gen_cards.generate_batch(count=1, credits=2, out_dir=str(tmp_path))
+    code = open(out_file, "r", encoding="utf-8").readline().strip()
+    jpeg_bytes = _make_exif_rotated_jpeg()
+    with TestClient(backend_app.app) as client:
+        r_bad = client.post(
+            "/api/chibi-redraw",
+            data={"card_code": code, "style": "chibi", "subject_type": "alien"},
+            files={"file": ("portrait.jpg", jpeg_bytes, "image/jpeg")},
+        )
+        assert r_bad.status_code == 400
+        assert client.get(f"/api/card/{code}").json()["credits_left"] == 2
+
+
+def test_consume_credit_rollbacks_on_cancelled_error(isolated_env):
+    """验证买家中途关闭网页/断连触发 asyncio.CancelledError (BaseException) 时自动退回 1 次卡密余额"""
+    import asyncio
+
+    _, tmp_path = isolated_env
+    out_file = gen_cards.generate_batch(count=1, credits=2, out_dir=str(tmp_path))
+    code = open(out_file, "r", encoding="utf-8").readline().strip()
+
+    with pytest.raises(asyncio.CancelledError):
+        with backend_app.consume_one_credit(code) as remaining:
+            assert remaining == 1
+            raise asyncio.CancelledError("模拟客户端中途关闭页面断连")
+
+    with TestClient(backend_app.app) as client:
+        assert client.get(f"/api/card/{code}").json()["credits_left"] == 2
 
 
 def test_remove_bg_defringe_and_zero_credit(isolated_env, monkeypatch, tmp_path):

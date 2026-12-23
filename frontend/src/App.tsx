@@ -2,14 +2,22 @@
 import { imageElementToBeads, loadImageFromSrc } from './imageToBeads';
 import {
   brandLabels,
+  colorDistance,
   getBrandOptionLabel,
   getBrandPalette,
+  getColor,
   mappedCode,
 } from './palette';
 import { createProject, withCells } from './project';
-import type { BeadProject, BrandId, SceneMode } from './types';
+import type { BeadProject, BrandId, PaletteColor, SceneMode } from './types';
 import { summarizeUsage } from './usage';
 import { buildPrintableLongImage, type BeadStatItem } from './utils/buildPrintableLongImage';
+import {
+  buildPrintablePdf,
+  computePrintablePdfPlan,
+  type BeadPitchMm,
+  type PrintablePdfResult,
+} from './utils/buildPrintablePdf';
 import { compressImageForUpload, loadAiImageCache, saveAiImageCache } from './utils/imageCache';
 import {
   drawPatternToCanvas,
@@ -21,7 +29,8 @@ import {
 const CARD_STORAGE_KEY = 'pd_card_code';
 const LAST_AI_SCENE_KEY = 'pd_last_ai_scene';
 
-type BoardSize = 52 | 104 | 156 | 208;
+type BoardSize = 52 | 78 | 104 | 156 | 208;
+type SubjectType = 'auto' | 'pet' | 'couple';
 
 type BoardOption = {
   size: BoardSize;
@@ -36,10 +45,17 @@ type DifficultyOption = {
 };
 
 const BOARD_OPTIONS: BoardOption[] = [
-  { size: 52, label: '52×52', desc: '单板小挂件' },
-  { size: 104, label: '104×104', desc: '四拼标准人像' },
-  { size: 156, label: '156×156', desc: '九拼精细大图' },
-  { size: 208, label: '208×208', desc: '十六拼巨幅挂画' },
+  { size: 52, label: '52×52', desc: '约13.5cm · 单板挂件' },
+  { size: 78, label: '78×78', desc: '约20cm · 推荐省半豆' },
+  { size: 104, label: '104×104', desc: '约27cm · 四拼标准' },
+  { size: 156, label: '156×156', desc: '约40cm · 九拼大图' },
+  { size: 208, label: '208×208', desc: '约54cm · 十六拼巨幅' },
+];
+
+const SUBJECT_OPTIONS: Array<{ id: SubjectType; label: string }> = [
+  { id: 'auto', label: '自动识别' },
+  { id: 'pet', label: '🐾 宠物锁花纹' },
+  { id: 'couple', label: '💑 情侣/双人' },
 ];
 
 const DIFFICULTY_OPTIONS: DifficultyOption[] = [
@@ -123,8 +139,9 @@ export default function App() {
   const [bgReady, setBgReady] = useState<boolean>(true);
   const isAiLoading = aiLoadingScene !== null;
 
-  // 默认参数：104×104 四拼标准人像 + 标准推荐 ≤24色 + 自动镂空省豆 + MARD 基础实色 221色
-  const [boardSize, setBoardSize] = useState<BoardSize>(104);
+  // 默认参数：78×78 黄金甜点尺寸 + 标准推荐 ≤24色 + 自动镂空省豆 + MARD 基础实色 221色
+  const [boardSize, setBoardSize] = useState<BoardSize>(78);
+  const [subjectType, setSubjectType] = useState<SubjectType>('auto');
   const [brand, setBrand] = useState<BrandId>('MARD');
   const [maxColors, setMaxColors] = useState<15 | 24 | 28 | 48>(24);
   const [removeBackground, setRemoveBackground] = useState<boolean>(true);
@@ -133,10 +150,20 @@ export default function App() {
   const [stripBottomCaptionPref, setStripBottomCaptionPref] = useState<boolean | null>(null);
   const [zoomScale, setZoomScale] = useState<number>(100);
 
-  // 图纸项目与长图导出弹窗
-  const [project, setProject] = useState<BeadProject>(() => createProject(104, 104, '拼豆定制图纸', 'MARD'));
+  // 图纸项目、整色替换覆盖表与长图/PDF导出弹窗
+  const [baseProject, setBaseProject] = useState<BeadProject>(() => createProject(78, 78, '拼豆定制图纸', 'MARD'));
+  const [colorOverrides, setColorOverrides] = useState<Record<string, string>>({});
+  const [replaceSourceColorId, setReplaceSourceColorId] = useState<string | null>(null);
+  const [replaceSearchText, setReplaceSearchText] = useState('');
+
   const [longImageUrl, setLongImageUrl] = useState<string | null>(null);
   const [isExporting, setIsExporting] = useState(false);
+
+  const [pdfModalOpen, setPdfModalOpen] = useState(false);
+  const [pdfPitchMm, setPdfPitchMm] = useState<BeadPitchMm>(2.6);
+  const [pdfResult, setPdfResult] = useState<PrintablePdfResult | null>(null);
+  const [pdfActivePageIdx, setPdfActivePageIdx] = useState(0);
+  const [isPdfExporting, setIsPdfExporting] = useState(false);
 
   const previewCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -205,14 +232,16 @@ export default function App() {
 
   const effectiveStripCaption =
     sceneMode === 'anime' ? (stripBottomCaptionPref ?? boardSize <= 64) : false;
-  const isSmallBoardLocked = sceneMode === 'realistic' || sceneMode === 'korean';
+  const minBoardForScene: BoardSize =
+    sceneMode === 'realistic' ? 104 : sceneMode === 'korean' ? 78 : 52;
+  const isSmallBoardLocked = minBoardForScene > 52;
 
-  // 遵守像素物理边界：写实与韩系漫改禁用 52×52 单板，切入时自动跳转至 156/104
+  // 遵守像素物理边界：韩系漫改需 78 格起、真人写实需 104 四拼起，切入时自动跳转至合理尺寸
   useEffect(() => {
-    if (isSmallBoardLocked && boardSize < 104) {
+    if (boardSize < minBoardForScene) {
       setBoardSize(sceneMode === 'realistic' ? 156 : 104);
     }
-  }, [isSmallBoardLocked, boardSize, sceneMode]);
+  }, [boardSize, minBoardForScene, sceneMode]);
 
   // 当底图或本地参数变化时，纯本地实时重算像素图纸（零网络请求）
   useEffect(() => {
@@ -231,11 +260,11 @@ export default function App() {
       tolerance: 26,
       removeBackgroundDeltaE: 14,
       minIslandSize: 15,
-      speckleReduction: sceneMode === 'chibi' ? 2 : 1,
+      speckleReduction: 1,
       generationStyle: isRealistic ? 'realistic' : 'cartoon',
       sceneMode,
       preserveDarkLines: !isRealistic,
-      mergeDeltaEThreshold: sceneMode === 'korean' ? 4.2 : undefined,
+      mergeDeltaEThreshold: sceneMode === 'korean' ? 5.0 : undefined,
       portraitEnhance: isRealistic,
       enableDithering: isRealistic && enableDithering,
       ditherStrength: 0.22,
@@ -245,9 +274,11 @@ export default function App() {
       stripBottomCaption: effectiveStripCaption,
     });
 
-    const baseProject = createProject(result.width, result.height, SCENE_LABELS[sceneMode], brand);
-    const updated = withCells(baseProject, result.cells, result.width, result.height);
-    setProject(updated);
+    const base = createProject(result.width, result.height, SCENE_LABELS[sceneMode], brand);
+    const updated = withCells(base, result.cells, result.width, result.height);
+    setBaseProject(updated);
+    setColorOverrides({});
+    setReplaceSourceColorId(null);
   }, [
     activeImageEl,
     cutoutImageEl,
@@ -261,9 +292,110 @@ export default function App() {
     effectiveStripCaption,
   ]);
 
+  // 应用用户手工一键整色替换映射表，画布/统计/长图/PDF 实时同步且不丢原图
+  const project = useMemo(() => {
+    const overrideKeys = Object.keys(colorOverrides);
+    if (overrideKeys.length === 0) return baseProject;
+    const mappedCells = baseProject.cells.map((cell) => {
+      if (!cell) return null;
+      return colorOverrides[cell] ?? cell;
+    });
+    return withCells(baseProject, mappedCells, baseProject.width, baseProject.height);
+  }, [baseProject, colorOverrides]);
+
+  const activeBrandPalette = useMemo(
+    () => getBrandPalette(brand, { includeSpecialBeads }),
+    [brand, includeSpecialBeads],
+  );
+
+  const overrideCount = useMemo(() => Object.keys(colorOverrides).length, [colorOverrides]);
   const usageRows = useMemo(() => summarizeUsage(project), [project]);
   const totalBeads = useMemo(() => usageRows.reduce((sum, row) => sum + row.count, 0), [usageRows]);
   const hasPattern = totalBeads > 0;
+
+  const pdfPlanPreview = useMemo(
+    () => (hasPattern ? computePrintablePdfPlan(project, pdfPitchMm) : null),
+    [hasPattern, project, pdfPitchMm],
+  );
+
+  // 打开 PDF 弹窗或切换豆径（2.6mm / 5.0mm）时实时重建 1:1 分页 PDF
+  useEffect(() => {
+    if (!pdfModalOpen || !hasPattern) return;
+    setIsPdfExporting(true);
+    const timer = window.setTimeout(() => {
+      try {
+        const realisticThumbCanvas = renderRealisticBeadsCanvas(project, {
+          cellSize: 12,
+          showPegboard: false,
+          padding: 12,
+        });
+        const stats: BeadStatItem[] = usageRows.map((row) => ({
+          code: mappedCode(row.color, brand),
+          hex: row.color.hex,
+          count: row.count,
+        }));
+        const res = buildPrintablePdf(
+          project,
+          stats,
+          {
+            brandLabel: brandLabels[brand],
+            pitchMm: pdfPitchMm,
+          },
+          realisticThumbCanvas,
+        );
+        setPdfResult(res);
+        setPdfActivePageIdx(0);
+      } catch {
+        setStatusMsg({ type: 'error', text: 'A4 分页 PDF 生成失败，请稍后重试' });
+        setPdfModalOpen(false);
+      } finally {
+        setIsPdfExporting(false);
+      }
+    }, 30);
+    return () => window.clearTimeout(timer);
+  }, [pdfModalOpen, pdfPitchMm, hasPattern, project, usageRows, brand]);
+
+  // 整色替换弹窗候选推荐：当前图内相近色（一键合并减色） + 同品牌色卡平替色（支持色号搜索）
+  const replaceModalData = useMemo(() => {
+    if (!replaceSourceColorId) return null;
+    const sourceRow = usageRows.find((r) => r.color.id === replaceSourceColorId);
+    const sourceColor = sourceRow?.color ?? getColor(replaceSourceColorId);
+    if (!sourceColor) return null;
+
+    const inPatternCandidates = usageRows
+      .filter((r) => r.color.id !== sourceColor.id)
+      .map((r) => ({
+        color: r.color,
+        count: r.count,
+        distance: colorDistance(sourceColor.rgb, r.color.rgb),
+      }))
+      .sort((a, b) => a.distance - b.distance)
+      .slice(0, 8);
+
+    const keyword = replaceSearchText.trim().toUpperCase();
+    const paletteCandidates: Array<{ color: PaletteColor; distance: number; inUseCount: number }> = [];
+    const usageCountMap = new Map(usageRows.map((r) => [r.color.id, r.count]));
+    for (const cand of activeBrandPalette) {
+      if (cand.id === sourceColor.id) continue;
+      const code = mappedCode(cand, brand).toUpperCase();
+      if (keyword && !code.includes(keyword) && !cand.primaryCode.toUpperCase().includes(keyword)) {
+        continue;
+      }
+      paletteCandidates.push({
+        color: cand,
+        distance: colorDistance(sourceColor.rgb, cand.rgb),
+        inUseCount: usageCountMap.get(cand.id) ?? 0,
+      });
+    }
+    paletteCandidates.sort((a, b) => a.distance - b.distance);
+
+    return {
+      sourceColor,
+      sourceCount: sourceRow?.count ?? 0,
+      inPatternCandidates,
+      paletteCandidates: keyword ? paletteCandidates.slice(0, 24) : paletteCandidates.slice(0, 15),
+    };
+  }, [replaceSourceColorId, replaceSearchText, usageRows, activeBrandPalette, brand]);
 
   // 暴露只读全量统计与网格结构供自动化多场景压测看板精确校验（无 UI 影响）
   useEffect(() => {
@@ -402,9 +534,17 @@ export default function App() {
       const compressedBlob = await compressImageForUpload(fileToSend, 1024);
       const formData = new FormData();
       formData.append('card_code', cardCodeToUse);
-      const effectiveTargetSize = targetScene === 'korean' && boardSize < 104 ? 104 : boardSize;
+      const effectiveTargetSize: BoardSize =
+        targetScene === 'korean'
+          ? boardSize < 78 || (subjectType === 'couple' && boardSize < 104)
+            ? 104
+            : boardSize
+          : subjectType === 'couple' && boardSize < 104
+            ? 104
+            : boardSize;
       formData.append('style', styleToSend);
       formData.append('target_size', String(effectiveTargetSize));
+      formData.append('subject_type', subjectType);
       formData.append('file', compressedBlob, 'upload.jpg');
 
       const resp = await fetch('/api/chibi-redraw', {
@@ -442,24 +582,22 @@ export default function App() {
 
       const aiImg = await loadImageFromSrc(payload.image_base64);
       setSceneMode(targetScene);
-      // 保留合理尺寸：korean 锁定 104（若为 52/156/208 自动切至 104）；chibi 保留用户选中的 52 或 104
-      setBoardSize((prev) =>
-        targetScene === 'korean'
-          ? prev < 104 || prev > 104
-            ? 104
-            : prev
-          : prev > 104
-            ? 104
-            : prev,
-      );
+      // 保留合理尺寸：couple 默认 104；korean 开放 78/104（切入若 <78 或 >104 默认切 104）；chibi 保留 52/78/104
+      setBoardSize((prev) => {
+        if (subjectType === 'couple' && prev < 104) return 104;
+        if (targetScene === 'korean') {
+          return prev < 78 || prev > 104 ? 104 : prev;
+        }
+        return prev > 104 ? 78 : prev;
+      });
       setRemoveBackground(true);
-      setMaxColors(targetScene === 'korean' ? 28 : 24);
+      setMaxColors(targetScene === 'korean' ? 24 : 24);
       setEnableDithering(false);
       setActiveImageEl(aiImg);
       setPreviewView('chart');
       setStatusMsg({
         type: 'success',
-        text: `${SCENE_LABELS[targetScene]}底图已生成！现在切换尺寸、品牌和色数均在本地免费实时重算`,
+        text: `${SCENE_LABELS[targetScene]}底图已缓存！下方切换 78/104 尺寸与五大品牌色卡全免费；不满意当前花色或角度也可随时再抽 1 次`,
       });
     } catch {
       setStatusMsg({
@@ -476,7 +614,7 @@ export default function App() {
     if (targetScene === 'realistic') {
       setBoardSize(156);
       setRemoveBackground(true);
-      setMaxColors(48);
+      setMaxColors(24);
       setEnableDithering(true);
     } else {
       setRemoveBackground(true);
@@ -614,9 +752,9 @@ export default function App() {
         applyLocalScenePreset('realistic');
       } else {
         setSceneMode(demo.scene);
-        setBoardSize(104);
+        setBoardSize(demo.scene === 'chibi' ? 78 : 104);
         setRemoveBackground(true);
-        setMaxColors(demo.scene === 'korean' ? 28 : 24);
+        setMaxColors(24);
         setEnableDithering(false);
       }
       setActiveImageEl(img);
@@ -687,7 +825,7 @@ export default function App() {
       setSceneMode(restoredScene);
       setBoardSize(104);
       setRemoveBackground(true);
-      setMaxColors(restoredScene === 'korean' ? 28 : 24);
+      setMaxColors(24);
       setEnableDithering(false);
       setActiveImageEl(img);
       setStatusMsg({ type: 'info', text: '已免费载入上次 AI 底图，可自由切换尺寸与色卡' });
@@ -736,6 +874,77 @@ export default function App() {
     } finally {
       setIsExporting(false);
     }
+  }
+
+  function handleOpenColorReplace(colorId: string) {
+    if (isChartLocked) {
+      focusCardActivation('请先在顶部输入并激活闲鱼卡密，即可点击色号一键整色替换');
+      return;
+    }
+    setReplaceSearchText('');
+    setReplaceSourceColorId(colorId);
+  }
+
+  function handleApplyColorReplace(sourceId: string, targetId: string) {
+    if (sourceId === targetId) {
+      setReplaceSourceColorId(null);
+      return;
+    }
+    const sourceCol = getColor(sourceId);
+    const targetCol = getColor(targetId);
+    const sourceCount = usageRows.find((r) => r.color.id === sourceId)?.count ?? 0;
+
+    setColorOverrides((prev) => {
+      const next: Record<string, string> = {};
+      for (const [origId, mappedId] of Object.entries(prev)) {
+        const finalTarget = mappedId === sourceId ? targetId : mappedId;
+        if (finalTarget !== origId) {
+          next[origId] = finalTarget;
+        }
+      }
+      if (targetId !== sourceId) {
+        next[sourceId] = targetId;
+      }
+      return next;
+    });
+    setReplaceSourceColorId(null);
+    setReplaceSearchText('');
+    if (sourceCol && targetCol) {
+      setStatusMsg({
+        type: 'success',
+        text: `已将全图 ${mappedCode(sourceCol, brand)}（${sourceCount}颗）替换为 ${mappedCode(targetCol, brand)}，预览与导出清单已实时同步`,
+      });
+    }
+  }
+
+  function handleResetColorOverrides() {
+    setColorOverrides({});
+    setStatusMsg({ type: 'info', text: '已恢复原始配色方案' });
+  }
+
+  function handleOpenPdfModal() {
+    if (!hasPattern || isAiLoading) return;
+    if (isChartLocked) {
+      focusCardActivation(
+        '请先在顶部输入并激活闲鱼卡密，即可导出 A4 1:1 实体比例分页打印 PDF',
+      );
+      return;
+    }
+    setPdfResult(null);
+    setPdfActivePageIdx(0);
+    setPdfModalOpen(true);
+  }
+
+  function handleDownloadPdfFile() {
+    if (!pdfResult) return;
+    const blobUrl = URL.createObjectURL(pdfResult.blob);
+    const link = document.createElement('a');
+    link.href = blobUrl;
+    link.download = pdfResult.fileName;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    window.setTimeout(() => URL.revokeObjectURL(blobUrl), 8000);
   }
 
   function handleDesktopDownload() {
@@ -907,33 +1116,40 @@ export default function App() {
             </div>
           )}
 
+          <div className="subject-pill-bar" data-testid="subject-type-bar" role="group" aria-label="主体类型提示">
+            <span className="subject-pill-label">主体：</span>
+            {SUBJECT_OPTIONS.map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                data-testid={`subject-${opt.id}`}
+                className={`subject-pill ${subjectType === opt.id ? 'active' : ''}`}
+                onClick={() => setSubjectType(opt.id)}
+                disabled={isAiLoading}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+
           <div className="scene-grid-2" data-testid="scene-selector-grid">
             <button
               type="button"
-              data-testid="scene-realistic"
-              className={`scene-card ${sceneMode === 'realistic' && activeImageEl ? 'active' : ''}`}
-              onClick={() => handleSelectScene('realistic')}
+              data-testid="scene-chibi"
+              className={`scene-card scene-ai ${sceneMode === 'chibi' ? 'active' : ''} ${aiLoadingScene === 'chibi' ? 'loading' : ''}`}
+              onClick={() => handleSelectScene('chibi')}
               disabled={isAiLoading}
             >
               <div className="scene-card-top">
-                <span className="scene-title">📷 1:1写实</span>
-                <span className="scene-badge local">无限转</span>
+                <span className="scene-title">
+                  {aiLoadingScene === 'chibi' && <span className="btn-spinner" aria-hidden="true" />}
+                  {aiLoadingScene === 'chibi' ? 'AI Q版中' : '✨ 萌系Q版'}
+                </span>
+                <span className="scene-badge ai">主推 · -1次</span>
               </div>
-              <span className="scene-sub">冷白皮柔光抖动 · 告别色斑</span>
-            </button>
-
-            <button
-              type="button"
-              data-testid="scene-anime"
-              className={`scene-card ${sceneMode === 'anime' && activeImageEl ? 'active' : ''}`}
-              onClick={() => handleSelectScene('anime')}
-              disabled={isAiLoading}
-            >
-              <div className="scene-card-top">
-                <span className="scene-title">🎨 动漫直转</span>
-                <span className="scene-badge local">无限转</span>
-              </div>
-              <span className="scene-sub">表情包1:1锐利 + 镂空省豆</span>
+              <span className="scene-sub">
+                {aiLoadingScene === 'chibi' ? '预计需 10~25 秒，请勿关闭' : '单人/萌宠锁花纹 · 78/104推荐'}
+              </span>
             </button>
 
             <button
@@ -948,32 +1164,38 @@ export default function App() {
                   {aiLoadingScene === 'korean' && <span className="btn-spinner" aria-hidden="true" />}
                   {aiLoadingScene === 'korean' ? 'AI 漫改中' : '💑 韩系漫改'}
                 </span>
-                <span className="scene-badge ai">-1次</span>
+                <span className="scene-badge ai">情侣 · -1次</span>
               </div>
               <span className="scene-sub">
-                {aiLoadingScene === 'korean' ? '预计需 10~25 秒，请勿关闭' : '1:1 锁构图与情侣互动姿势'}
+                {aiLoadingScene === 'korean' ? '预计需 10~25 秒，请勿关闭' : '1:1 锁构图与合照互动姿势'}
               </span>
             </button>
 
             <button
               type="button"
-              data-testid="scene-chibi"
-              className={`scene-card scene-ai ${sceneMode === 'chibi' ? 'active' : ''} ${aiLoadingScene === 'chibi' ? 'loading' : ''}`}
-              onClick={() => handleSelectScene('chibi')}
+              data-testid="scene-anime"
+              className={`scene-card scene-card-wide ${sceneMode === 'anime' && activeImageEl ? 'active' : ''}`}
+              onClick={() => handleSelectScene('anime')}
               disabled={isAiLoading}
             >
               <div className="scene-card-top">
-                <span className="scene-title">
-                  {aiLoadingScene === 'chibi' && <span className="btn-spinner" aria-hidden="true" />}
-                  {aiLoadingScene === 'chibi' ? 'AI Q版中' : '✨ 萌系Q版'}
-                </span>
-                <span className="scene-badge ai">-1次</span>
+                <span className="scene-title">🎨 动漫 / 表情包 1:1 直转</span>
+                <span className="scene-badge local">免扣次无限转</span>
               </div>
-              <span className="scene-sub">
-                {aiLoadingScene === 'chibi' ? '预计需 10~25 秒，请勿关闭' : '二头身纯白底萌偶挂件'}
-              </span>
+              <span className="scene-sub">二次元头像、三丽鸥、表情包梗图锐利还原 + 自动镂空省豆</span>
             </button>
           </div>
+
+          <button
+            type="button"
+            data-testid="scene-realistic"
+            className={`scene-secondary-btn ${sceneMode === 'realistic' && activeImageEl ? 'active' : ''}`}
+            onClick={() => handleSelectScene('realistic')}
+            disabled={isAiLoading}
+          >
+            <span className="scene-secondary-title">📷 更多工具：1:1 真人写实直转（进阶相框大画·不推荐新手）</span>
+            <span className="scene-badge local">无限转</span>
+          </button>
 
           {sceneMode === 'realistic' && (
             <div className="board-hint-banner" data-testid="realistic-scene-hint">
@@ -1084,19 +1306,43 @@ export default function App() {
                 )}
               </div>
 
-              <div className="mini-usage-strip" data-testid="mini-usage-strip">
-                {usageRows.slice(0, 12).map((row) => (
-                  <div key={row.color.id} className="mini-chip">
-                    <span className="mini-swatch" style={{ backgroundColor: row.color.hex }} />
-                    <span className="mini-code">
-                      {isChartLocked ? '**' : mappedCode(row.color, brand)}
-                    </span>
-                    <span className="mini-count">×{row.count}</span>
-                  </div>
-                ))}
-                {usageRows.length > 12 && (
-                  <span className="mini-more">共 {usageRows.length} 色，全量见长图清单</span>
+              <div className="usage-replace-bar">
+                <span className="usage-replace-tip">
+                  {isChartLocked
+                    ? '🔒 激活卡密后可点击色号一键整色替换'
+                    : '🎨 缺豆？点击任意色号一键整色替换 / 合并减色'}
+                </span>
+                {overrideCount > 0 && (
+                  <button
+                    type="button"
+                    data-testid="reset-color-overrides-btn"
+                    className="btn-reset-overrides"
+                    onClick={handleResetColorOverrides}
+                  >
+                    ↩ 恢复原色 ({overrideCount})
+                  </button>
                 )}
+              </div>
+
+              <div className="mini-usage-strip" data-testid="mini-usage-strip">
+                {usageRows.map((row) => {
+                  const codeLabel = isChartLocked ? '**' : mappedCode(row.color, brand);
+                  const isOverriddenTarget = Object.values(colorOverrides).includes(row.color.id);
+                  return (
+                    <button
+                      key={row.color.id}
+                      type="button"
+                      data-testid={`usage-chip-${row.color.id}`}
+                      className={`mini-chip mini-chip-btn ${isOverriddenTarget ? 'replaced' : ''}`}
+                      title={isChartLocked ? '激活卡密后可替换色号' : `点击将全图 ${codeLabel} 替换为其他色号`}
+                      onClick={() => handleOpenColorReplace(row.color.id)}
+                    >
+                      <span className="mini-swatch" style={{ backgroundColor: row.color.hex }} />
+                      <span className="mini-code">{codeLabel}</span>
+                      <span className="mini-count">×{row.count}</span>
+                    </button>
+                  );
+                })}
               </div>
             </>
           ) : (
@@ -1118,30 +1364,33 @@ export default function App() {
           </div>
 
           <div className="param-group">
-            <label className="param-label">板子尺寸</label>
-            <div className="option-grid-2">
+            <label className="param-label">板子尺寸（2.6mm小豆成品尺寸，5mm大豆约×2）</label>
+            <div className="option-grid-2 option-grid-board">
               {BOARD_OPTIONS.map((opt) => {
-                const locked = opt.size === 52 && isSmallBoardLocked;
+                const locked = opt.size < minBoardForScene;
+                const lockText = minBoardForScene === 104 ? '需104四拼起' : '需78格起';
                 return (
                   <button
                     key={opt.size}
                     type="button"
                     data-testid={`board-size-${opt.size}`}
-                    className={`option-btn ${boardSize === opt.size ? 'active' : ''} ${locked ? 'disabled-locked' : ''}`}
+                    className={`option-btn ${opt.size === 208 ? 'option-btn-wide' : ''} ${boardSize === opt.size ? 'active' : ''} ${locked ? 'disabled-locked' : ''}`}
                     disabled={locked}
                     onClick={() => {
                       if (!locked) setBoardSize(opt.size);
                     }}
                   >
                     <strong>{opt.label}</strong>
-                    <span>{locked ? '需104四拼起' : opt.desc}</span>
+                    <span>{locked ? lockText : opt.desc}</span>
                   </button>
                 );
               })}
             </div>
             {isSmallBoardLocked && (
               <div className="board-hint-banner" data-testid="small-board-hint">
-                💡 写实与韩系漫改需 104×104 四拼起以保证五官清晰；52×52 单板仅开放给萌系 Q 版与动漫表情包
+                {sceneMode === 'realistic'
+                  ? '💡 真人写实需 104×104 四拼起以保证五官可辨；小挂件请使用「✨ 萌系Q版」'
+                  : '💡 韩系漫改需 78×78 起（双人情侣推荐 104×104）；52×52 单板挂件请用「✨ 萌系Q版」'}
               </div>
             )}
           </div>
@@ -1289,8 +1538,221 @@ export default function App() {
                 ? '🔒 激活卡密解锁导出高清施工图纸 + 清单'
                 : '📥 生成高清施工图纸 + 采购清单'}
           </button>
+
+          <button
+            type="button"
+            data-testid="open-pdf-export-btn"
+            className="btn-generate-pdf"
+            disabled={!hasPattern || isAiLoading}
+            onClick={handleOpenPdfModal}
+          >
+            {isChartLocked
+              ? '🖨️ 激活卡密解锁 A4 1:1 垫板打印 PDF'
+              : `🖨️ 导出 A4 1:1 垫板打印 PDF${pdfPlanPreview ? `（约 ${pdfPlanPreview.totalPages} 页 · 可垫透明板照摆）` : ''}`}
+          </button>
         </div>
       </main>
+
+      {/* 一键整色替换轻弹窗（缺豆平替 & 合并减色） */}
+      {replaceModalData && (
+        <div
+          className="sheet-overlay"
+          role="dialog"
+          aria-modal="true"
+          data-testid="color-replace-modal"
+          onClick={() => setReplaceSourceColorId(null)}
+        >
+          <div className="sheet-card" onClick={(e) => e.stopPropagation()}>
+            <div className="sheet-header">
+              <div className="sheet-source-info">
+                <span
+                  className="sheet-source-swatch"
+                  style={{ backgroundColor: replaceModalData.sourceColor.hex }}
+                />
+                <div>
+                  <strong>
+                    整色替换：{mappedCode(replaceModalData.sourceColor, brand)}（{replaceModalData.sourceCount}颗）
+                  </strong>
+                  <span>把全图该色号一键换成手头已有豆子，0 扣次可随时还原</span>
+                </div>
+              </div>
+              <button
+                type="button"
+                className="sheet-close-btn"
+                aria-label="关闭整色替换"
+                onClick={() => setReplaceSourceColorId(null)}
+              >
+                ✕
+              </button>
+            </div>
+
+            {replaceModalData.inPatternCandidates.length > 0 && (
+              <div className="sheet-section">
+                <div className="sheet-section-title">当前图纸已有相近色（点击一键合并减色）</div>
+                <div className="replace-chip-grid">
+                  {replaceModalData.inPatternCandidates.map((cand) => (
+                    <button
+                      key={cand.color.id}
+                      type="button"
+                      data-testid={`replace-inpattern-${cand.color.id}`}
+                      className="replace-option-chip"
+                      onClick={() =>
+                        handleApplyColorReplace(replaceModalData.sourceColor.id, cand.color.id)
+                      }
+                    >
+                      <span className="mini-swatch" style={{ backgroundColor: cand.color.hex }} />
+                      <span className="replace-code">{mappedCode(cand.color, brand)}</span>
+                      <span className="replace-meta">已有{cand.count}颗</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            <div className="sheet-section">
+              <div className="sheet-section-title">
+                {brandLabels[brand]} 色卡平替色号（按感知色差 ΔE 从近到远）
+              </div>
+              <input
+                type="text"
+                data-testid="replace-color-search"
+                className="replace-search-input"
+                placeholder="输入色号快速筛选（如 H7、F14、B10）"
+                value={replaceSearchText}
+                onChange={(e) => setReplaceSearchText(e.target.value)}
+              />
+              <div className="replace-chip-grid replace-chip-scroll">
+                {replaceModalData.paletteCandidates.length > 0 ? (
+                  replaceModalData.paletteCandidates.map((cand) => {
+                    const tag = cand.distance < 6 ? '极近' : cand.distance < 12 ? '相近' : '可选';
+                    return (
+                      <button
+                        key={cand.color.id}
+                        type="button"
+                        data-testid={`replace-palette-${cand.color.id}`}
+                        className="replace-option-chip"
+                        onClick={() =>
+                          handleApplyColorReplace(replaceModalData.sourceColor.id, cand.color.id)
+                        }
+                      >
+                        <span className="mini-swatch" style={{ backgroundColor: cand.color.hex }} />
+                        <span className="replace-code">{mappedCode(cand.color, brand)}</span>
+                        <span className="replace-meta">
+                          {cand.inUseCount > 0 ? `图内${cand.inUseCount}颗` : tag}
+                        </span>
+                      </button>
+                    );
+                  })
+                ) : (
+                  <div className="replace-empty">未找到匹配色号，请核对输入</div>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* A4 1:1 分页打印 PDF 导出与逐页长按保存弹窗 */}
+      {pdfModalOpen && (
+        <div className="modal-overlay" role="dialog" aria-modal="true" data-testid="pdf-export-modal">
+          <div className="modal-tip-bar pdf-tip-bar">
+            🖨️ A4 1:1 实体比例垫板打印：打印请务必选「100% 实际大小」，微信内可翻页长按每页存相册
+          </div>
+
+          <div className="pdf-control-bar">
+            <div className="pdf-pitch-tabs">
+              <button
+                type="button"
+                data-testid="pdf-pitch-2.6"
+                className={`pdf-pitch-tab ${pdfPitchMm === 2.6 ? 'active' : ''}`}
+                onClick={() => setPdfPitchMm(2.6)}
+              >
+                2.6mm 小豆（主流·52板分块）
+              </button>
+              <button
+                type="button"
+                data-testid="pdf-pitch-5"
+                className={`pdf-pitch-tab ${pdfPitchMm === 5.0 ? 'active' : ''}`}
+                onClick={() => setPdfPitchMm(5.0)}
+              >
+                5.0mm 大豆（32×44分块）
+              </button>
+            </div>
+            {pdfPlanPreview && (
+              <div className="pdf-plan-meta" data-testid="pdf-plan-meta">
+                成品约 {pdfPlanPreview.finishedWidthCm}×{pdfPlanPreview.finishedHeightCm} cm · 共{' '}
+                {pdfPlanPreview.totalPages} 页（1页总览清单 + {pdfPlanPreview.tiles.length}页分板）
+              </div>
+            )}
+          </div>
+
+          <div className="modal-scroll-body pdf-preview-body">
+            {isPdfExporting || !pdfResult ? (
+              <div className="pdf-loading-box">
+                <span className="btn-spinner" aria-hidden="true" />
+                <span>正在按 {pdfPitchMm}mm 实体比例排版 A4 分页图纸...</span>
+              </div>
+            ) : (
+              <div className="pdf-page-stage">
+                <div className="pdf-pager-row">
+                  <button
+                    type="button"
+                    data-testid="pdf-prev-page"
+                    className="pdf-pager-btn"
+                    disabled={pdfActivePageIdx <= 0}
+                    onClick={() => setPdfActivePageIdx((p) => Math.max(0, p - 1))}
+                  >
+                    ‹ 上一页
+                  </button>
+                  <span className="pdf-page-indicator" data-testid="pdf-page-indicator">
+                    {pdfResult.pageTitles[pdfActivePageIdx]}
+                  </span>
+                  <button
+                    type="button"
+                    data-testid="pdf-next-page"
+                    className="pdf-pager-btn"
+                    disabled={pdfActivePageIdx >= pdfResult.pageDataUrls.length - 1}
+                    onClick={() =>
+                      setPdfActivePageIdx((p) => Math.min(pdfResult.pageDataUrls.length - 1, p + 1))
+                    }
+                  >
+                    下一页 ›
+                  </button>
+                </div>
+
+                <img
+                  src={pdfResult.pageDataUrls[pdfActivePageIdx]}
+                  alt={pdfResult.pageTitles[pdfActivePageIdx]}
+                  className="modal-long-img pdf-page-img"
+                  data-testid="pdf-page-img"
+                />
+              </div>
+            )}
+          </div>
+
+          <div className="modal-footer">
+            <button
+              type="button"
+              data-testid="download-pdf-btn"
+              className="btn-download-pc"
+              disabled={!pdfResult || isPdfExporting}
+              onClick={handleDownloadPdfFile}
+            >
+              {pdfResult
+                ? `📥 下载全套 A4 PDF（${pdfResult.plan.totalPages}页）`
+                : '正在生成 PDF...'}
+            </button>
+            <button
+              type="button"
+              data-testid="close-pdf-modal-btn"
+              className="btn-close-modal"
+              onClick={() => setPdfModalOpen(false)}
+            >
+              返回修改
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* 全屏施工长图 Modal（支持微信/闲鱼 WebView 长按保存） */}
       {longImageUrl && (
@@ -1308,14 +1770,24 @@ export default function App() {
           </div>
           <div className="modal-footer">
             <button type="button" className="btn-download-pc" onClick={handleDesktopDownload}>
-              下载 PNG 文件
+              下载 PNG
+            </button>
+            <button
+              type="button"
+              className="btn-modal-pdf-jump"
+              onClick={() => {
+                setLongImageUrl(null);
+                handleOpenPdfModal();
+              }}
+            >
+              🖨️ 导出A4 PDF
             </button>
             <button
               type="button"
               className="btn-close-modal"
               onClick={() => setLongImageUrl(null)}
             >
-              返回修改
+              返回
             </button>
           </div>
         </div>

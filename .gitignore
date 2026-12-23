@@ -33,6 +33,7 @@ Thumbs.db
 
 # 压测与 E2E 本地临时输出及缓存图
 tests/benchmark_outputs/
+tests/phase_ab_outputs/
 tests/screenshots/
 tests/real_orders/
 tests/benchmark_report*.html

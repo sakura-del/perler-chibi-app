@@ -114,9 +114,13 @@ def run_e2e() -> None:
 
                 page.goto(f"http://127.0.0.1:{web_port}/", wait_until="networkidle")
 
-                # 1. 验证默认参数：104x104 + 208x208 存在 + <=24色 + 四大画风入口 + 五大品牌选项
-                assert "active" in (page.get_by_test_id("board-size-104").get_attribute("class") or "")
+                # 1. 验证默认参数：78x78 甜点尺寸(含成品厘米数) + 208x208 存在 + <=24色 + 主体胶囊 + 四大画风入口 + 五大品牌选项
+                assert "active" in (page.get_by_test_id("board-size-78").get_attribute("class") or "")
+                assert "约20cm" in page.get_by_test_id("board-size-78").inner_text()
                 page.get_by_test_id("board-size-208").wait_for(state="visible")
+                page.get_by_test_id("subject-type-bar").wait_for(state="visible")
+                for sub_id in ("subject-auto", "subject-pet", "subject-couple"):
+                    page.get_by_test_id(sub_id).wait_for(state="visible")
                 assert "active" in (page.get_by_test_id("difficulty-24").get_attribute("class") or "")
                 for sc in ("scene-realistic", "scene-anime", "scene-korean", "scene-chibi"):
                     page.get_by_test_id(sc).wait_for(state="visible")
@@ -138,19 +142,19 @@ def run_e2e() -> None:
                 page.get_by_test_id("pattern-preview-canvas").wait_for(state="visible")
                 demo_stat = page.get_by_test_id("pattern-stat-badge").inner_text()
                 cat_color_count = int(re.search(r"(\d+)色", demo_stat).group(1))
-                assert "104×104" in demo_stat and 6 <= cat_color_count <= 14, f"橘猫案例统计异常: {demo_stat}"
+                assert "78×78" in demo_stat and 6 <= cat_color_count <= 14, f"橘猫案例统计异常: {demo_stat}"
                 assert page.get_by_test_id("card-lock-overlay").count() == 0, "实测案例不应锁定"
 
                 page.get_by_test_id("demo-case-realistic").click()
                 page.wait_for_timeout(240)
                 assert "active" in (page.get_by_test_id("board-size-156").get_attribute("class") or "")
-                assert "active" in (page.get_by_test_id("difficulty-48").get_attribute("class") or "")
+                assert "active" in (page.get_by_test_id("difficulty-24").get_attribute("class") or "")
                 assert page.get_by_test_id("toggle-dithering").get_attribute("aria-checked") == "true"
                 assert page.get_by_test_id("toggle-remove-bg").get_attribute("aria-checked") == "true"
 
                 page.get_by_test_id("demo-case-korean").click()
                 page.wait_for_timeout(180)
-                assert "active" in (page.get_by_test_id("difficulty-28").get_attribute("class") or "")
+                assert "active" in (page.get_by_test_id("difficulty-24").get_attribute("class") or "")
                 page.get_by_test_id("view-realistic-btn").click()
                 page.wait_for_timeout(100)
                 page.get_by_test_id("view-chart-btn").click()
@@ -188,24 +192,26 @@ def run_e2e() -> None:
                 assert page.get_by_test_id("long-image-modal").count() == 0, "未激活卡密不应导出长图"
                 print("[E2E] 未激活卡密：拟真成品免费验货 + 色号遮罩防白嫖拦截验证通过")
 
-                # 测试切换到「1:1 真人写实」自动设为 156×156、禁用 52×52、<=48色、开启细腻抖动及 208×208 规格
+                # 测试切换到「1:1 真人写实」自动设为 156×156、禁用 52×52 与 78×78、<=24色、开启细腻抖动及 208×208 规格
                 page.get_by_test_id("scene-realistic").click()
                 page.wait_for_timeout(240)
                 assert "active" in (page.get_by_test_id("board-size-156").get_attribute("class") or "")
                 assert page.get_by_test_id("board-size-52").is_disabled(), "写实模式应禁用 52×52 单板"
+                assert page.get_by_test_id("board-size-78").is_disabled(), "写实模式应禁用 78×78 中板"
                 assert "需104四拼起" in page.get_by_test_id("board-size-52").inner_text()
                 assert page.get_by_test_id("toggle-remove-bg").get_attribute("aria-checked") == "true"
-                assert "active" in (page.get_by_test_id("difficulty-48").get_attribute("class") or "")
+                assert "active" in (page.get_by_test_id("difficulty-24").get_attribute("class") or "")
                 assert page.get_by_test_id("toggle-dithering").get_attribute("aria-checked") == "true"
                 page.get_by_test_id("board-size-208").click()
                 page.wait_for_timeout(280)
                 stat_208 = page.get_by_test_id("pattern-stat-badge").inner_text()
                 assert "208" in stat_208, f"208×208 切换未生效: {stat_208}"
-                # 切回 104×104 与动漫模式，确认 52×52 恢复可用
+                # 切回 104×104 与动漫模式，确认 52×52 与 78×78 恢复可用
                 page.get_by_test_id("board-size-104").click()
                 page.get_by_test_id("scene-anime").click()
                 page.wait_for_timeout(180)
                 assert not page.get_by_test_id("board-size-52").is_disabled(), "动漫模式应开放 52×52 单板"
+                assert not page.get_by_test_id("board-size-78").is_disabled(), "动漫模式应开放 78×78 甜点尺寸"
 
                 stat_text = page.get_by_test_id("pattern-stat-badge").inner_text()
                 assert "104×" in stat_text, f"默认应按 104 长边出图，实际: {stat_text}"
@@ -288,6 +294,108 @@ def run_e2e() -> None:
                         assert any(re.fullmatch(r"\d+", c) for c in codes), f"{brand_id} 应含纯数字色号: {codes}"
                 assert len(redraw_requests) == 0, f"切品牌不应调用后端重绘: {redraw_requests}"
                 print("[E2E] 国内五大品牌色卡本地切换零扣次验证通过")
+
+                # 5.5 Phase C 验证 1：点击色号一键整色替换（合并减色 + 搜索 + 恢复原色）
+                stat_before = page.evaluate("() => window.__PERLER_BENCH_STATS__")
+                colors_before = stat_before["colorsUsed"]
+                beads_before = stat_before["totalBeads"]
+                assert colors_before >= 3, f"整色替换前色数不足: {colors_before}"
+
+                first_chip = page.locator('[data-testid^="usage-chip-"]').first
+                first_chip.click()
+                replace_modal = page.get_by_test_id("color-replace-modal")
+                replace_modal.wait_for(state="visible")
+                page.screenshot(path=str(SCREENSHOT_DIR / "06_color_replace_modal.png"))
+
+                # 测试色号搜索过滤
+                search_input = page.get_by_test_id("replace-color-search")
+                search_input.fill("H7")
+                page.wait_for_timeout(80)
+                assert page.locator('[data-testid^="replace-palette-"]').count() >= 1
+                search_input.fill("")
+                page.wait_for_timeout(80)
+
+                # 点击当前图纸已有相近色第一项进行合并减色
+                page.locator('[data-testid^="replace-inpattern-"]').first.click()
+                page.wait_for_timeout(150)
+                assert replace_modal.count() == 0, "点击替换后弹窗应自动关闭"
+                stat_after = page.evaluate("() => window.__PERLER_BENCH_STATS__")
+                assert stat_after["colorsUsed"] == colors_before - 1, (
+                    f"合并减色后应减少1色: {colors_before} -> {stat_after['colorsUsed']}"
+                )
+                assert stat_after["totalBeads"] == beads_before, (
+                    f"整色替换不应改变总豆数: {beads_before} -> {stat_after['totalBeads']}"
+                )
+                assert page.get_by_test_id("reset-color-overrides-btn").is_visible()
+
+                # 点击恢复原色
+                page.get_by_test_id("reset-color-overrides-btn").click()
+                page.wait_for_timeout(150)
+                stat_restored = page.evaluate("() => window.__PERLER_BENCH_STATS__")
+                assert stat_restored["colorsUsed"] == colors_before
+                assert stat_restored["totalBeads"] == beads_before
+                assert len(redraw_requests) == 0
+                print(
+                    f"[E2E] 一键整色替换与恢复原色验证通过: {colors_before}色 -> {stat_after['colorsUsed']}色 -> {stat_restored['colorsUsed']}色 (总豆数恒定 {beads_before})"
+                )
+
+                # 5.6 Phase C 验证 2：A4 1:1 分页打印 PDF 导出、翻页预览、2.6/5.0mm 切换与 PDF 1.4 字节结构校验
+                page.get_by_test_id("open-pdf-export-btn").click()
+                pdf_modal = page.get_by_test_id("pdf-export-modal")
+                pdf_modal.wait_for(state="visible")
+                page.get_by_test_id("pdf-page-img").wait_for(state="visible", timeout=15000)
+                page.wait_for_timeout(200)
+
+                meta_26 = page.get_by_test_id("pdf-plan-meta").inner_text()
+                assert "1页总览清单" in meta_26 and "分板" in meta_26, f"PDF 分页文案异常: {meta_26}"
+                page.screenshot(path=str(SCREENSHOT_DIR / "07_pdf_modal_mobile.png"))
+
+                # 保存第 1 页总览与第 2 页分板原图供肉眼核验
+                p1_src = page.get_by_test_id("pdf-page-img").get_attribute("src") or ""
+                (SCREENSHOT_DIR / "08_pdf_page1_cover.jpg").write_bytes(
+                    base64.b64decode(p1_src.split(",", 1)[1])
+                )
+                page.get_by_test_id("pdf-next-page").click()
+                page.wait_for_timeout(150)
+                p2_title = page.get_by_test_id("pdf-page-indicator").inner_text()
+                assert "第 2/" in p2_title and "分板" in p2_title, f"翻页标题异常: {p2_title}"
+                p2_src = page.get_by_test_id("pdf-page-img").get_attribute("src") or ""
+                assert p2_src != p1_src, "翻页后图片应切换为第 2 页分板"
+                (SCREENSHOT_DIR / "09_pdf_page2_tile.jpg").write_bytes(
+                    base64.b64decode(p2_src.split(",", 1)[1])
+                )
+
+                # 切换 5.0mm 大豆验证分页重算，再切回 2.6mm 并真实触发下载校验二进制 PDF
+                page.get_by_test_id("pdf-pitch-5").click()
+                page.wait_for_timeout(500)
+                page.get_by_test_id("pdf-page-img").wait_for(state="visible", timeout=15000)
+                meta_50 = page.get_by_test_id("pdf-plan-meta").inner_text()
+                assert meta_50 != meta_26, f"切换 5.0mm 后物理尺寸与页数应更新: {meta_26} vs {meta_50}"
+
+                page.get_by_test_id("pdf-pitch-2.6").click()
+                page.wait_for_timeout(500)
+                page.get_by_test_id("pdf-page-img").wait_for(state="visible", timeout=15000)
+
+                with page.expect_download() as dl_info:
+                    page.get_by_test_id("download-pdf-btn").click()
+                download = dl_info.value
+                assert download.suggested_filename.endswith(".pdf"), f"下载文件名异常: {download.suggested_filename}"
+                pdf_tmp_path = SCREENSHOT_DIR / "exported_test_a4.pdf"
+                download.save_as(str(pdf_tmp_path))
+                pdf_bytes = pdf_tmp_path.read_bytes()
+                assert pdf_bytes.startswith(b"%PDF-1.4"), "PDF 文件头不合规"
+                assert b"%%EOF" in pdf_bytes[-32:], "PDF 文件尾缺失 %%EOF"
+                assert b"/MediaBox [0 0 595.28 841.89]" in pdf_bytes, "PDF A4 物理尺寸 MediaBox 不准确"
+                assert b"/Filter /DCTDecode" in pdf_bytes, "PDF 缺失高清图像流"
+                assert b"xref\n" in pdf_bytes, "PDF 缺失交叉引用表 xref"
+                page_count_match = re.search(rb"/Count (\d+)", pdf_bytes)
+                assert page_count_match and int(page_count_match.group(1)) >= 2, "PDF 页数异常"
+                print(
+                    f"[E2E] A4 1:1 分页打印 PDF 验证通过: {download.suggested_filename} "
+                    f"({int(page_count_match.group(1))}页, {len(pdf_bytes)//1024}KB)"
+                )
+                page.get_by_test_id("close-pdf-modal-btn").click()
+                page.wait_for_timeout(120)
 
                 # 6. 点击「AI 韩系漫改」注入 800ms 延迟测试 AI Loading 态，将卡密 AI 额度消耗至 0
                 def delay_redraw(route):

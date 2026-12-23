@@ -42,8 +42,16 @@ STYLE_PROMPTS: dict[str, str] = {
         "with only <15% crisp hard-edge pale gray shadow accents tucked under ears, chin, or paws — "
         "NEVER cover white fur in muddy mid-gray or brown-gray shading. "
         "Use natural warm skin tone clearly distinct from pure white eyes or white shirts.\n"
-        "4. Traits: Preserve key recognizable traits (hairstyle, glasses, outfit color, pet coat pattern and eye color).\n"
-        "5. DO NOT draw fake pixel grids, bead textures, or halftone dots."
+        "4. STRICT COAT, HAIR & MARKING FIDELITY: Preserve the EXACT fur colors, stripe/spot pattern, ear shape, "
+        "hairstyle, glasses, outfit color, and eye iris color of the original photo "
+        "(e.g. a brown/gray tabby cat MUST stay brown/gray tabby — NEVER turn a tabby into calico or orange; "
+        "a black-and-white dog MUST stay black-and-white). NEVER substitute generic cartoon colors.\n"
+        "5. EYES & DARK FUR SEPARATION: Draw LARGE expressive eyes (>= 1/7 of head width) with pure solid black "
+        "pupils/outlines (#0D0D0D), crisp oversized pure-white catchlight highlights (bold 20-28px solid white dots "
+        "at 1024px so they never disappear after pixelation), and clearly visible iris color or white sclera. "
+        "For black/dark-furred pets or jet-black hair, paint the dark fur/hair in neutral dark charcoal gray (#484848, strictly neutral gray with NO blue tint) — "
+        "visibly lighter than the pure black (#0D0D0D) pupils and eye outlines — so eyes NEVER merge into dark fur.\n"
+        "6. DO NOT draw fake pixel grids, bead textures, or halftone dots."
     ),
     "portrait": (
         "Transform the subject(s) in this photo into a crisp Korean webtoon / manhwa style "
@@ -65,7 +73,8 @@ STYLE_PROMPTS: dict[str, str] = {
         "3. Clean Flat Korean Manhwa Coloring (16-22 Solid Colors): STRICT hard-edge flat solid cel-shaded color blocks only "
         "(NO gradients, NO airbrushing, NO volumetric soft shading, NO photographic noise). "
         "Give clear rosy coral-pink lips, subtle warm peach cheek blush, distinct white sclera and crisp dark pupils, "
-        "clean light shirts with minimal crisp fold lines, and 2-3 hard-edge tonal layers for hair and clothing on a pure solid #FFFFFF white background.\n"
+        "clean light shirts with minimal crisp fold lines, and 2-3 hard-edge tonal layers for hair and clothing on a pure solid #FFFFFF white background. "
+        "Simplify any fine plaid, gingham, stripes, or busy small fabric textures into solid color blocks or wide simple bold stripes (>= 60px wide at 1024px) — STRICTLY NO tiny checkerboard or dense grid patterns on clothes.\n"
         "4. Traits: Accurately preserve hairstyle, bangs, hair color, glasses, expression, couple/group interaction, and clothing hues.\n"
         "5. DO NOT draw fake pixel grids, bead textures, or halftone dots."
     ),
@@ -81,6 +90,43 @@ SMALL_BOARD_KEYCHAIN_ADDENDUM = (
     "frames with huge bright eye space inside and keep eyebrows clearly above the frame. Simplify flower crowns or hair "
     "accessories into 2-3 bold distinct color blocks."
 )
+
+CHIBI_52_HEAD_COMPOSITION = (
+    "1. CLOSE-UP BIG-HEAD KEYCHAIN COMPOSITION (CRITICAL FOR 52x52 MICRO-GRID): Draw ONLY the oversized cute chibi "
+    "head and face (with at most a tiny neck/collar hint at the very bottom — STRICTLY NO full body, NO legs, NO paws, "
+    "NO sitting torso). The head MUST occupy 74%-82% of the canvas height, centered directly on a pure solid #FFFFFF "
+    "white background (keep 10% pure white margin on all four sides). Make eyes extra large with crisp oversized pure-white "
+    "catchlights, distinct nose, and joyful mouth so every facial feature remains unmistakable at 52x52."
+)
+
+CHIBI_52_HEAD_KEYCHAIN_ADDENDUM = (
+    "\n7. CRITICAL FOR 52x52 KEYCHAIN GRID: Do NOT draw legs, paws, or a sitting body — draw a big-head chibi keychain "
+    "portrait ONLY so the eyes, nose, and mouth stay huge and unmistakable at 52x52."
+)
+
+SUBJECT_ADDENDA: dict[str, str] = {
+    "auto": "",
+    "pet": (
+        "\nPET SUBJECT PRIORITY: Strictly preserve THIS exact pet's original coat colors, tabby/spot/blaze markings, "
+        "ear shape, nose color, and iris color — NEVER turn a gray/brown tabby into an orange or calico cat, and "
+        "NEVER invent markings not in the photo. Paint dark/black fur in neutral dark charcoal gray (#484848, NO blue tint) lighter "
+        "than pure black (#0D0D0D) eyes/outlines, and draw oversized solid white eye catchlights and pink tongue/nose "
+        "so facial features stay unmistakable at 52-104 bead grid resolution."
+    ),
+    "couple": (
+        "\nCOUPLE / TWO-PERSON FRAMING: Frame both faces large and close together side-by-side filling >=78% of "
+        "canvas width so neither person's face becomes tiny. Keep beards neatly bounded from eyes and mouth. "
+        "If anyone wears glasses, draw simplified bold dark frames with wide bright white sclera and clear dark "
+        "pupils inside so eyeglasses NEVER break into scattered dots at 104x104. "
+        "Simplify any fine plaid/striped shirts into clean solid colors or very large bold blocks (NO tiny dense checkerboard)."
+    ),
+    "single": (
+        "\nSINGLE PORTRAIT PRIORITY: Keep the subject centered and large with unmistakable facial features, "
+        "oversized bright eye catchlights, and clean bold outlines around hands and small accessories."
+    ),
+}
+
+ALLOWED_SUBJECT_TYPES = set(SUBJECT_ADDENDA.keys())
 
 CHIBI_PROMPT = STYLE_PROMPTS["chibi"]
 
@@ -148,8 +194,8 @@ def consume_one_credit(card_code: str):
 
     try:
         yield remaining
-    except Exception:
-        # 下游 AI 生成失败，使用独立写连接自动补偿退回 1 次额度
+    except BaseException:
+        # 下游 AI 生成失败或客户端中途断开取消（asyncio.CancelledError），均自动补偿退回 1 次额度
         with sqlite3.connect(db_path, timeout=10.0) as rollback_conn:
             rollback_conn.execute(
                 "UPDATE redeem_cards SET credits_left = credits_left + 1 WHERE code = ?",
@@ -181,12 +227,29 @@ def normalize_input_image(raw_bytes: bytes, max_side: int = 1024) -> bytes:
         ) from exc
 
 
-def build_style_prompt(style: str, target_size: int = 104) -> str:
-    """根据风格与目标拼豆板尺寸构建提示词（chibi 始终保持完整二头身坐姿；仅 portrait 小板追加紧凑头肩约束）"""
+def build_style_prompt(
+    style: str, target_size: int = 104, subject_type: str = "auto"
+) -> str:
+    """根据风格、目标板子尺寸与主体类型构建提示词（chibi 52 板走大头挂件，78/104 保持完整二头身）"""
     base = STYLE_PROMPTS.get(style, CHIBI_PROMPT)
-    if style == "portrait" and target_size <= 64:
-        return base + SMALL_BOARD_KEYCHAIN_ADDENDUM
-    return base
+    if style == "chibi" and target_size <= 64:
+        base = base.replace(
+            "1. Composition: Enlarge head/face proportions (cute big-head 2-head-tall chibi character), "
+            "centered illustration directly on a pure solid #FFFFFF white background "
+            "(keep >=10% pure white margin on all four sides so the character does not touch the frame).",
+            CHIBI_52_HEAD_COMPOSITION,
+        )
+    parts = [base]
+    clean_subject = (subject_type or "auto").strip().lower()
+    subject_note = SUBJECT_ADDENDA.get(clean_subject, "")
+    if subject_note:
+        parts.append(subject_note)
+    if target_size <= 64:
+        if style == "chibi":
+            parts.append(CHIBI_52_HEAD_KEYCHAIN_ADDENDUM)
+        elif style == "portrait":
+            parts.append(SMALL_BOARD_KEYCHAIN_ADDENDUM)
+    return "".join(parts)
 
 
 class ImageEditProvider(ABC):
@@ -194,7 +257,11 @@ class ImageEditProvider(ABC):
 
     @abstractmethod
     async def to_chibi_png(
-        self, png_bytes: bytes, style: str = "chibi", target_size: int = 104
+        self,
+        png_bytes: bytes,
+        style: str = "chibi",
+        target_size: int = 104,
+        subject_type: str = "auto",
     ) -> bytes:
         pass
 
@@ -203,7 +270,11 @@ class MockImageProvider(ImageEditProvider):
     """本地联调与自动化测试专用：不消耗外部 API，生成 1:1 纯白底平涂色块图"""
 
     async def to_chibi_png(
-        self, png_bytes: bytes, style: str = "chibi", target_size: int = 104
+        self,
+        png_bytes: bytes,
+        style: str = "chibi",
+        target_size: int = 104,
+        subject_type: str = "auto",
     ) -> bytes:
         with Image.open(io.BytesIO(png_bytes)) as im:
             smoothed = im.filter(ImageFilter.MedianFilter(size=5))
@@ -256,11 +327,15 @@ class GeminiImageProvider(ImageEditProvider):
         return types.GenerateContentConfig(**cfg_kwargs)
 
     async def to_chibi_png(
-        self, png_bytes: bytes, style: str = "chibi", target_size: int = 104
+        self,
+        png_bytes: bytes,
+        style: str = "chibi",
+        target_size: int = 104,
+        subject_type: str = "auto",
     ) -> bytes:
         from google.genai import types
 
-        prompt = build_style_prompt(style, target_size)
+        prompt = build_style_prompt(style, target_size, subject_type)
         contents = [
             types.Part.from_bytes(data=png_bytes, mime_type="image/png"),
             prompt,
@@ -324,9 +399,13 @@ class OpenAIImageProvider(ImageEditProvider):
         self.quality = os.getenv("OPENAI_IMAGE_QUALITY", "low")
 
     async def to_chibi_png(
-        self, png_bytes: bytes, style: str = "chibi", target_size: int = 104
+        self,
+        png_bytes: bytes,
+        style: str = "chibi",
+        target_size: int = 104,
+        subject_type: str = "auto",
     ) -> bytes:
-        prompt = build_style_prompt(style, target_size)
+        prompt = build_style_prompt(style, target_size, subject_type)
         file_obj = io.BytesIO(png_bytes)
         file_obj.name = "input.png"
         kwargs = {
@@ -431,12 +510,16 @@ async def chibi_redraw(
     card_code: str = Form(...),
     style: str = Form("chibi"),
     target_size: int = Form(104),
+    subject_type: str = Form("auto"),
     file: UploadFile = File(...),
 ):
-    """扣减 1 次卡密额度并调用模型重绘为纯白底平涂图（chibi/portrait），失败时自动回滚额度"""
+    """扣减 1 次卡密额度并调用模型重绘为纯白底平涂图（chibi/portrait），失败或断连取消时自动回滚额度"""
     clean_style = style.strip().lower()
     if clean_style not in STYLE_PROMPTS:
         raise HTTPException(status_code=400, detail="不支持的重绘风格，请选择 chibi 或 portrait")
+    clean_subject = (subject_type or "auto").strip().lower()
+    if clean_subject not in ALLOWED_SUBJECT_TYPES:
+        raise HTTPException(status_code=400, detail="不支持的主体类型，请选择 auto / pet / couple / single")
     clean_target_size = max(32, min(256, int(target_size or 104)))
 
     raw_bytes = await file.read()
@@ -452,6 +535,7 @@ async def chibi_redraw(
                 normalized_png,
                 style=clean_style,
                 target_size=clean_target_size,
+                subject_type=clean_subject,
             )
     except HTTPException:
         raise

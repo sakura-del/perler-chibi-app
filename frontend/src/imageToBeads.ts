@@ -15,10 +15,14 @@ type SampledCell = {
   samples: Array<[number, number, number]>;
   average: [number, number, number] | null;
   backgroundShare: number;
+  /** 高对比眼白/高光点保底中位像素（优先级高于内部黑线，防止眼高光被吞） */
+  highlightOverrideRgb?: [number, number, number] | null;
   /** 保线采样识别出的深色五官/手指描边中位像素 */
   lineOverrideRgb?: [number, number, number] | null;
-  /** 保线采样识别出的高彩度唇色/腮红中位像素 */
+  /** 保线采样识别出的高彩度唇色/红舌/腮红中位像素 */
   lipAccentRgb?: [number, number, number] | null;
+  /** 是否属于高反差五官/高光保护锚点，禁止被后续降噪擦除 */
+  isFeatureAnchor?: boolean;
 };
 
 const styleProfiles: Record<GenerationStyle, StyleProfile> = {
@@ -1364,9 +1368,10 @@ export function mergeTraceAntialiasColors(
   width: number,
   _height: number,
   candidates: PaletteColor[],
-  minTotalBeads = 1500,
-  maxTraceCount = 3,
+  minTotalBeads = 0,
+  maxTraceCount = 2,
   preserveKoreanFeatures = false,
+  anchorMask?: Uint8Array | null,
 ): Array<string | null> {
   const positionsByColor = new Map<string, number[]>();
   let totalBeads = 0;
@@ -1383,7 +1388,6 @@ export function mergeTraceAntialiasColors(
     list.push(i);
   }
 
-  // 小尺寸板（<=1500颗）保留眼睛/鼻尖等点缀色
   if (totalBeads <= minTotalBeads || positionsByColor.size <= 1) {
     return cells;
   }
@@ -1395,25 +1399,38 @@ export function mergeTraceAntialiasColors(
     colorMap.get(id) ?? getColor(id);
 
   const majorColors: Array<{ id: string; color: PaletteColor }> = [];
-  const traceIds: string[] = [];
+  const candidateTraces: Array<{ id: string; color: PaletteColor; indices: number[] }> = [];
 
   positionsByColor.forEach((indices, id) => {
     const color = lookupColor(id);
     if (!color) return;
-    const chroma = colorChroma(color.rgb);
-    const isEyeWhite = color.lab[0] > 93 && chroma < 10 && indices.length >= 3;
-    // 清理 <= maxTraceCount(3) 颗的抗锯齿孤立杂色豆（含 korean 模式）；保留连续高光与 >=3 颗的纯白眼白
-    if (
-      indices.length > maxTraceCount ||
-      isEyeWhite ||
-      isContiguousHighlightCluster(color, indices, width)
-    ) {
+    if (indices.length > maxTraceCount) {
       majorColors.push({ id, color });
     } else {
-      traceIds.push(id);
+      candidateTraces.push({ id, color, indices });
     }
   });
+
+  const hasMajorWhite = majorColors.some(
+    (entry) => entry.color.lab[0] > 90 && colorChroma(entry.color.rgb) < 14,
+  );
+  const traceIds: string[] = [];
+  for (const item of candidateTraces) {
+    const chroma = colorChroma(item.color.rgb);
+    // 仅当全图主色中完全没有白豆、且恰好有 2 颗纯白眼高光时破例保留；其余 <=2 颗废色号一律并入最相近主色，彻底杜绝买 1-2 颗豆的采购项
+    const isSolePairEyeWhite =
+      !hasMajorWhite &&
+      item.indices.length >= 2 &&
+      item.color.lab[0] > 93 &&
+      chroma < 10;
+    if (isSolePairEyeWhite) {
+      majorColors.push({ id: item.id, color: item.color });
+    } else {
+      traceIds.push(item.id);
+    }
+  }
   void preserveKoreanFeatures;
+  void anchorMask;
 
   if (majorColors.length === 0 || traceIds.length === 0) {
     return cells;
@@ -1511,6 +1528,7 @@ function quantizePixelsToBeads(
     options.generationStyle === 'realistic' && Boolean(options.enableDithering);
   let baseCells: Array<string | null>;
 
+  let anchorMask: Uint8Array | null = null;
   if (useDithering) {
     const ditherStrength = isSmallGrid
       ? Math.min(options.ditherStrength ?? 0.22, 0.08)
@@ -1529,6 +1547,8 @@ function quantizePixelsToBeads(
   } else {
     const cellRgbCache = new Map<number, PaletteColor>();
     const cells = sampledCells.map((cell) => chooseCellColor(cell, candidates, profile, cellRgbCache));
+    // 构建高反差五官/高光保护锚点掩码，防止眼睛高光、彩瞳、粉舌、鼻头与小饰品在降噪中被吞没
+    anchorMask = buildFeatureAnchorMask(cells, sampledCells, width, height, candidates);
     const mergedCells = mergeSimilarColors(cells, postSpeckleStrength, candidates, mergeDeltaEThreshold);
     const compactCells = reduceTinyRegions(
       mergedCells,
@@ -1538,6 +1558,7 @@ function quantizePixelsToBeads(
       candidates,
       mergeDeltaEThreshold,
       isKorean,
+      anchorMask,
     );
     baseCells = reduceSpeckles(
       compactCells,
@@ -1546,6 +1567,7 @@ function quantizePixelsToBeads(
       postSpeckleStrength,
       candidates,
       mergeDeltaEThreshold,
+      anchorMask,
     );
   }
 
@@ -1562,7 +1584,7 @@ function quantizePixelsToBeads(
       : thinLShapedDarkLineCorners(prunedCells, width, height, candidates);
   // Step 2：空间边缘过渡抗锯齿脏豆吸附（保护高饱和五官）
   const snappedCells = snapEdgeAntialiasHalos(thinnedCells, width, height, candidates);
-  // Step 2.5：清理 4-孤立空间麻点杂色豆（双向保护米白眼白与小板黑瞳）
+  // Step 2.5：清理 4-孤立空间麻点杂色豆（双向保护米白眼白、小板黑瞳与五官锚点）
   const cleanedCells = cleanupIsolatedSpeckles(
     snappedCells,
     width,
@@ -1571,6 +1593,7 @@ function quantizePixelsToBeads(
     options.generationStyle === 'realistic' ? 28 : 24,
     false,
     isSmallGrid,
+    anchorMask,
   );
   // Step 3：物理连通保障（无贴纸白圈、无跨空域 3 格白柱，语义透明图防误填背景空洞）
   const connectedCells = ensurePhysicallyConnected(
@@ -1591,20 +1614,372 @@ function quantizePixelsToBeads(
     options.generationStyle === 'realistic' ? 28 : 24,
     true,
     isSmallGrid,
+    anchorMask,
   );
-  // 最后清理全局极微量抗锯齿零星色号（放在连通填洞后，确保总豆数准确反映最终成图）
+  // Step 3.8：非锚点 4-邻域孤立单颗与 <=2 颗非描边微块收敛（将猫/狗非五官碎点率压低至 <=1.5%，绝不伤五官与黑线）
+  const smoothedSingletons =
+    options.generationStyle === 'realistic'
+      ? polishedCells
+      : smoothNonAnchorSingletons(polishedCells, width, height, candidates, anchorMask, 26);
+  // Step 3.9：清理外轮廓黑边外侧紧邻背景的 1-2 颗抗锯齿白边残留痘（保护主体内部眼睛高光）
+  const dehaloedOuterCells =
+    options.generationStyle === 'realistic'
+      ? smoothedSingletons
+      : stripOuterWhiteOutlineArtifacts(smoothedSingletons, width, height, candidates);
+  // Step 4：全尺寸（含 52/78/104）清理 <3 颗零星采购废色号（彻底杜绝 1-2 颗零星备料项）
   const finalCells = mergeTraceAntialiasColors(
-    polishedCells,
+    dehaloedOuterCells,
     width,
     height,
     candidates,
-    1500,
-    3,
+    0,
+    2,
     isKorean,
+    anchorMask,
   );
   const colorsUsed = new Set(finalCells.filter(Boolean)).size;
   const totalBeads = finalCells.filter(Boolean).length;
   return { width, height, cells: finalCells, colorsUsed, totalBeads };
+}
+
+/**
+ * 清理外轮廓黑边外侧挂着的 1-2 颗纯白背景抗锯齿残留痘：
+ * 仅删除直接紧贴透明背景（且不连着浅色主体内部）、所有非空 4-邻域均为深色描边（L* < 40）的极小白色外溢点，
+ * 绝不触碰主体内部眼白高光或猫耳/白毛等大块白色。
+ */
+function stripOuterWhiteOutlineArtifacts(
+  cells: Array<string | null>,
+  width: number,
+  height: number,
+  candidates: PaletteColor[],
+): Array<string | null> {
+  const total = width * height;
+  if (total === 0) return cells;
+
+  const colorMap = new Map<string, PaletteColor>();
+  for (const c of candidates) colorMap.set(c.id, c);
+  const lookup = (id: string | null): PaletteColor | undefined =>
+    id ? colorMap.get(id) ?? getColor(id) : undefined;
+
+  const isWhiteBead = (id: string | null): boolean => {
+    const col = lookup(id);
+    return Boolean(col && col.lab[0] >= 89 && colorChroma(col.rgb) < 18);
+  };
+
+  const out = cells.slice();
+  const visited = new Uint8Array(total);
+  const dirs = [
+    [-1, 0],
+    [1, 0],
+    [0, -1],
+    [0, 1],
+  ] as const;
+
+  for (let start = 0; start < total; start += 1) {
+    if (visited[start] || !isWhiteBead(out[start])) continue;
+    const region: number[] = [];
+    const queue = [start];
+    visited[start] = 1;
+    let emptyEdges = 0;
+    let nonEmptyNeighbors = 0;
+    let darkNeighbors = 0;
+
+    for (let head = 0; head < queue.length; head += 1) {
+      const idx = queue[head];
+      region.push(idx);
+      const cx = idx % width;
+      const cy = Math.floor(idx / width);
+      for (let d = 0; d < 4; d += 1) {
+        const nx = cx + dirs[d][0];
+        const ny = cy + dirs[d][1];
+        if (nx < 0 || ny < 0 || nx >= width || ny >= height) {
+          emptyEdges += 1;
+          continue;
+        }
+        const ni = ny * width + nx;
+        const nid = out[ni];
+        if (!nid) {
+          emptyEdges += 1;
+          continue;
+        }
+        if (isWhiteBead(nid)) {
+          if (!visited[ni]) {
+            visited[ni] = 1;
+            queue.push(ni);
+          }
+        } else {
+          nonEmptyNeighbors += 1;
+          const nc = lookup(nid);
+          if (nc && nc.lab[0] < 40) {
+            darkNeighbors += 1;
+          }
+        }
+      }
+    }
+
+    // 面积 <= 3 颗、暴露在外部背景边缘（至少 2 条空边）且所有非空邻豆均为深色描边 -> 必为外轮廓白边残留痘
+    if (region.length <= 3 && emptyEdges >= 2 && nonEmptyNeighbors > 0 && darkNeighbors === nonEmptyNeighbors) {
+      for (const idx of region) {
+        out[idx] = null;
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * 构建五官/高光高反差特征锚点掩码：
+ * 标记采样阶段识别的眼白高光、粉红舌/唇，以及主体内部面积 1..12 颗且与周围 ΔE2000 > 20 的高反差小色块
+ * （如眼睛高光、彩瞳、鼻头、金饰），禁止在后续降噪与小块合并中被误擦。
+ */
+function buildFeatureAnchorMask(
+  cells: Array<string | null>,
+  sampledCells: SampledCell[],
+  width: number,
+  height: number,
+  candidates: PaletteColor[],
+): Uint8Array {
+  const total = width * height;
+  const anchor = new Uint8Array(total);
+  if (total === 0) return anchor;
+
+  for (let i = 0; i < total; i += 1) {
+    if (sampledCells[i]?.isFeatureAnchor) {
+      anchor[i] = 1;
+    }
+  }
+
+  const colorMap = new Map<string, PaletteColor>();
+  for (const c of candidates) colorMap.set(c.id, c);
+  const lookup = (id: string | null): PaletteColor | undefined =>
+    id ? colorMap.get(id) ?? getColor(id) : undefined;
+
+  const visited = new Uint8Array(total);
+  const queue = new Int32Array(total);
+  const dirs = [
+    [-1, 0],
+    [1, 0],
+    [0, -1],
+    [0, 1],
+  ] as const;
+
+  for (let start = 0; start < total; start += 1) {
+    const cid = cells[start];
+    if (!cid || visited[start]) continue;
+    const selfCol = lookup(cid);
+    if (!selfCol) continue;
+
+    let head = 0;
+    let tail = 0;
+    queue[tail++] = start;
+    visited[start] = 1;
+    const pixels: number[] = [];
+    let touchesEmptyOrBorder = false;
+    const borderNeighborCols: PaletteColor[] = [];
+
+    while (head < tail) {
+      const curr = queue[head++];
+      pixels.push(curr);
+      const cx = curr % width;
+      const cy = Math.floor(curr / width);
+      if (cx === 0 || cx === width - 1 || cy === 0 || cy === height - 1) {
+        touchesEmptyOrBorder = true;
+      }
+      for (let d = 0; d < 4; d += 1) {
+        const nx = cx + dirs[d][0];
+        const ny = cy + dirs[d][1];
+        if (nx < 0 || ny < 0 || nx >= width || ny >= height) continue;
+        const ni = ny * width + nx;
+        const nid = cells[ni];
+        if (!nid) {
+          touchesEmptyOrBorder = true;
+          continue;
+        }
+        if (nid === cid) {
+          if (!visited[ni]) {
+            visited[ni] = 1;
+            queue[tail++] = ni;
+          }
+        } else {
+          const nc = lookup(nid);
+          if (nc) borderNeighborCols.push(nc);
+        }
+      }
+    }
+
+    if (touchesEmptyOrBorder || pixels.length > 12 || borderNeighborCols.length === 0) continue;
+
+    const chroma = colorChroma(selfCol.rgb);
+    const isHighlight = selfCol.lab[0] > 86 && chroma < 24;
+    const isPurePupil = selfCol.lab[0] < 18;
+    const isVividFeature = chroma > 32 || selfCol.lab[1] > 18;
+    if (!isHighlight && !isPurePupil && !isVividFeature) continue;
+
+    let distSum = 0;
+    for (let k = 0; k < borderNeighborCols.length; k += 1) {
+      distSum += deltaE2000(selfCol.lab, borderNeighborCols[k].lab);
+    }
+    const meanDist = distSum / borderNeighborCols.length;
+    if (meanDist > 20) {
+      for (let k = 0; k < pixels.length; k += 1) {
+        anchor[pixels[k]] = 1;
+      }
+    }
+  }
+
+  return anchor;
+}
+
+/**
+ * 非锚点 4-邻域孤立单颗与 <=2 颗非描边零散微块收敛：
+ * 严格跳过 anchorMask 保护的五官/高光锚点与连续深色描边骨架，
+ * 仅合并毛发花纹/抗锯齿处的孤立单豆和 2 颗碎块，将全图 4-邻域孤立率压低至 <=1.5%。
+ */
+function smoothNonAnchorSingletons(
+  cells: Array<string | null>,
+  width: number,
+  height: number,
+  candidates: PaletteColor[],
+  anchorMask?: Uint8Array | null,
+  maxDeltaE = 26,
+): Array<string | null> {
+  const colorMap = new Map<string, PaletteColor>();
+  for (const c of candidates) colorMap.set(c.id, c);
+  const lookup = (id: string | null): PaletteColor | undefined =>
+    id ? colorMap.get(id) ?? getColor(id) : undefined;
+
+  let curr = cells.slice();
+  // Pass 1：清理非锚点、非深色斜线骨架的 4-孤立单豆
+  for (let pass = 0; pass < 2; pass += 1) {
+    const next = curr.slice();
+    let changed = false;
+    for (let y = 0; y < height; y += 1) {
+      for (let x = 0; x < width; x += 1) {
+        const idx = y * width + x;
+        const cid = curr[idx];
+        if (!cid) continue;
+        if (anchorMask && anchorMask[idx] === 1) continue;
+
+        const adj4: string[] = [];
+        if (x > 0 && curr[idx - 1]) adj4.push(curr[idx - 1]!);
+        if (x < width - 1 && curr[idx + 1]) adj4.push(curr[idx + 1]!);
+        if (y > 0 && curr[idx - width]) adj4.push(curr[idx - width]!);
+        if (y < height - 1 && curr[idx + width]) adj4.push(curr[idx + width]!);
+        if (adj4.length === 0 || adj4.includes(cid)) continue;
+
+        const selfCol = lookup(cid);
+        if (!selfCol) continue;
+
+        let same8 = 0;
+        for (let dy = -1; dy <= 1; dy += 1) {
+          const ny = y + dy;
+          if (ny < 0 || ny >= height) continue;
+          for (let dx = -1; dx <= 1; dx += 1) {
+            if (dx === 0 && dy === 0) continue;
+            const nx = x + dx;
+            if (nx < 0 || nx >= width) continue;
+            if (curr[ny * width + nx] === cid) same8 += 1;
+          }
+        }
+        // 保留极暗连续斜线描边骨架（防止切断 1 格宽黑轮廓与细眼镜框）
+        if (selfCol.lab[0] < 24 && same8 >= 2) continue;
+        // 保护眼白高光点
+        if (
+          adj4.length === 4 &&
+          selfCol.lab[0] > 84 &&
+          colorChroma(selfCol.rgb) < 20 &&
+          adj4.some((nid) => {
+            const nc = lookup(nid);
+            return Boolean(nc && nc.lab[0] < 38);
+          })
+        ) {
+          continue;
+        }
+
+        const counts = new Map<string, number>();
+        for (const nid of adj4) counts.set(nid, (counts.get(nid) ?? 0) + 1);
+        const sorted = [...counts.entries()].sort((a, b) => b[1] - a[1]);
+        const [bestId, bestCnt] = sorted[0];
+        const bestCol = lookup(bestId);
+        if (!bestCol) continue;
+
+        // 严禁把纯黑瞳孔合并给高明度浅色；允许合并给同色系/邻近色或被 3+ 邻豆包围的过渡碎豆
+        if (selfCol.lab[0] < 16 && bestCol.lab[0] > 48 && same8 >= 1) continue;
+        const dist = deltaE2000(selfCol.lab, bestCol.lab);
+        const stronglySurrounded = bestCnt >= 3 || (adj4.length >= 2 && bestCnt === adj4.length);
+        if (stronglySurrounded || (bestCnt >= 2 && dist <= maxDeltaE)) {
+          next[idx] = bestId;
+          changed = true;
+        }
+      }
+    }
+    curr = next;
+    if (!changed) break;
+  }
+
+  // Pass 2：将面积 <= 2 颗、非锚点且非黑描边的内部零散小块并入相邻主色
+  const total = width * height;
+  const visited = new Uint8Array(total);
+  const next = curr.slice();
+  const dirs = [
+    [-1, 0],
+    [1, 0],
+    [0, -1],
+    [0, 1],
+  ] as const;
+
+  for (let start = 0; start < total; start += 1) {
+    const cid = curr[start];
+    if (!cid || visited[start]) continue;
+    const selfCol = lookup(cid);
+    if (!selfCol || selfCol.lab[0] < 24) {
+      visited[start] = 1;
+      continue;
+    }
+
+    const region: number[] = [];
+    const queue = [start];
+    visited[start] = 1;
+    let hasAnchor = false;
+    const borderCounts = new Map<string, number>();
+
+    for (let head = 0; head < queue.length; head += 1) {
+      const idx = queue[head];
+      region.push(idx);
+      if (anchorMask && anchorMask[idx] === 1) hasAnchor = true;
+      const cx = idx % width;
+      const cy = Math.floor(idx / width);
+      for (let d = 0; d < 4; d += 1) {
+        const nx = cx + dirs[d][0];
+        const ny = cy + dirs[d][1];
+        if (nx < 0 || ny < 0 || nx >= width || ny >= height) continue;
+        const ni = ny * width + nx;
+        const nid = curr[ni];
+        if (!nid) continue;
+        if (nid === cid) {
+          if (!visited[ni]) {
+            visited[ni] = 1;
+            queue.push(ni);
+          }
+        } else {
+          borderCounts.set(nid, (borderCounts.get(nid) ?? 0) + 1);
+        }
+      }
+    }
+
+    if (hasAnchor || region.length > 2 || borderCounts.size === 0) continue;
+    const sorted = [...borderCounts.entries()].sort((a, b) => b[1] - a[1]);
+    const bestId = sorted[0][0];
+    const bestCol = lookup(bestId);
+    if (!bestCol) continue;
+    if (deltaE2000(selfCol.lab, bestCol.lab) <= maxDeltaE) {
+      for (let k = 0; k < region.length; k += 1) {
+        next[region[k]] = bestId;
+      }
+    }
+  }
+
+  return next;
 }
 
 /**
@@ -1619,6 +1994,7 @@ function cleanupIsolatedSpeckles(
   maxDeltaE = 24,
   onlyZeroDegree = false,
   isSmallGrid = false,
+  anchorMask?: Uint8Array | null,
 ): Array<string | null> {
   const colorMap = new Map<string, PaletteColor>();
   for (const c of candidates) colorMap.set(c.id, c);
@@ -1635,6 +2011,7 @@ function cleanupIsolatedSpeckles(
         const idx = y * width + x;
         const cid = curr[idx];
         if (!cid) continue;
+        if (anchorMask && anchorMask[idx] === 1) continue;
 
         const adj4: string[] = [];
         if (x > 0 && curr[idx - 1]) adj4.push(curr[idx - 1]!);
@@ -2309,9 +2686,11 @@ function sampleGridCells(
         }
       }
 
+      let highlightOverrideRgb: [number, number, number] | null = null;
       let lineOverrideRgb: [number, number, number] | null = null;
       let lipAccentRgb: [number, number, number] | null = null;
       let forceOutlineKeep = false;
+      let isFeatureAnchor = false;
 
       if (preserveDarkLines && rawSamples.length >= 3) {
         const sampleLabs = rawSamples.map((rgb) => ({
@@ -2321,8 +2700,22 @@ function sampleGridCells(
         const darkAbsolute = sampleLabs
           .filter((item) => item.lab[0] < 30)
           .sort((a, b) => a.lab[0] - b.lab[0]);
+        const pureBlackCount = sampleLabs.filter((item) => item.lab[0] < 20).length;
+        const brightEyePixels = sampleLabs
+          .filter((item) => item.lab[0] > 88 && colorChroma(item.rgb) < 22)
+          .sort((a, b) => a.lab[0] - b.lab[0]);
+        const brightShare = brightEyePixels.length / rawSamples.length;
+        // 眼白/高光免疫黑线抢格：严格要求单元格完全处于主体内部（backgroundCount === 0），
+        // 严禁把外轮廓黑线与纯白背景的交界格误判成眼高光并在发顶/外框长出白色残留痘
+        const hasProtectedBrightEye =
+          backgroundCount === 0 &&
+          darkAbsolute.length >= 2 &&
+          brightShare >= (isSmallGrid ? 0.18 : 0.22);
 
-        if (isSmallGrid) {
+        if (hasProtectedBrightEye && pureBlackCount >= 2 && brightShare >= (isSmallGrid ? 0.24 : 0.28)) {
+          highlightOverrideRgb = brightEyePixels[Math.floor(brightEyePixels.length / 2)].rgb;
+          isFeatureAnchor = true;
+        } else if (isSmallGrid) {
           // 52×52 小板分级防黑面具采样：严禁 8.1% 外框膨胀与 22% 擦边黑线吞脸
           if (darkAbsolute.length >= 14 && backgroundCount / totalSamples >= profile.backgroundThreshold) {
             lineOverrideRgb = darkAbsolute[Math.floor(darkAbsolute.length / 2)].rgb;
@@ -2334,19 +2727,20 @@ function sampleGridCells(
               .filter((item) => p75L - item.lab[0] >= 28 && item.lab[0] < 34)
               .sort((a, b) => a.lab[0] - b.lab[0]);
             const minLineHits = Math.ceil(rawSamples.length * 0.3);
-            if (darkLinePixels.length >= minLineHits && centerDarkSamples.length >= 3) {
+            if (!hasProtectedBrightEye && darkLinePixels.length >= minLineHits && centerDarkSamples.length >= 3) {
               lineOverrideRgb = darkLinePixels[Math.floor(darkLinePixels.length / 2)].rgb;
-            } else if (preserveLipAccents) {
+            } else {
               const accentPixels = sampleLabs
-                .filter((item) => item.lab[1] > 16)
+                .filter((item) => item.lab[1] > (preserveLipAccents ? 16 : 18))
                 .sort((a, b) => a.lab[1] - b.lab[1]);
               if (accentPixels.length >= 3 && accentPixels.length / rawSamples.length >= 0.24) {
                 lipAccentRgb = accentPixels[Math.floor(accentPixels.length / 2)].rgb;
+                isFeatureAnchor = true;
               }
             }
           }
         } else {
-          // 104×104 及以上大板保持原阈值逻辑不变，确保零退化
+          // 78×78 及以上大板：外轮廓严格保线，内部保线阈值回调至 30% 防止男方眼睛与眼镜片被黑线吞没
           if (darkAbsolute.length >= 4 && backgroundCount / totalSamples >= profile.backgroundThreshold) {
             lineOverrideRgb = darkAbsolute[Math.floor(darkAbsolute.length / 2)].rgb;
             forceOutlineKeep = true;
@@ -2356,16 +2750,17 @@ function sampleGridCells(
             const darkLinePixels = sampleLabs
               .filter((item) => p75L - item.lab[0] >= 28 && item.lab[0] < 32)
               .sort((a, b) => a.lab[0] - b.lab[0]);
-            const minLineHits = Math.max(4, Math.ceil(rawSamples.length * 0.22));
+            const minLineHits = Math.max(5, Math.ceil(rawSamples.length * 0.3));
 
-            if (darkLinePixels.length >= minLineHits) {
+            if (!hasProtectedBrightEye && darkLinePixels.length >= minLineHits) {
               lineOverrideRgb = darkLinePixels[Math.floor(darkLinePixels.length / 2)].rgb;
-            } else if (preserveLipAccents) {
+            } else {
               const accentPixels = sampleLabs
-                .filter((item) => item.lab[1] > 16)
+                .filter((item) => item.lab[1] > (preserveLipAccents ? 16 : 18))
                 .sort((a, b) => a.lab[1] - b.lab[1]);
               if (accentPixels.length >= 3 && accentPixels.length / rawSamples.length >= 0.24) {
                 lipAccentRgb = accentPixels[Math.floor(accentPixels.length / 2)].rgb;
+                isFeatureAnchor = true;
               }
             }
           }
@@ -2383,8 +2778,10 @@ function sampleGridCells(
         samples,
         average: avgRgb,
         backgroundShare: forceOutlineKeep ? 0 : backgroundCount / totalSamples,
+        highlightOverrideRgb,
         lineOverrideRgb,
         lipAccentRgb,
+        isFeatureAnchor,
       });
     }
   }
@@ -2455,6 +2852,9 @@ function rankPaletteColors(
       total += 1;
       addCount(rgb, 1);
     });
+    if (cell.highlightOverrideRgb) {
+      addCount(cell.highlightOverrideRgb, 20);
+    }
     if (cell.lineOverrideRgb) {
       addCount(cell.lineOverrideRgb, isKorean ? 18 : 10);
     }
@@ -2510,8 +2910,22 @@ function selectCandidateColors(
       const threshold = isKorean
         ? baseThreshold
         : (baseThreshold + level * (chroma > 58 ? 1.0 : 2.2)) * profile.candidateDistanceFactor;
-      const nearestDistance = Math.min(...selected.map((item) => deltaE2000(color.lab, item.lab)));
-      if (nearestDistance < threshold) return false;
+      let nearestDistance = Number.POSITIVE_INFINITY;
+      let nearestItem = selected[0];
+      for (const item of selected) {
+        const d = deltaE2000(color.lab, item.lab);
+        if (d < nearestDistance) {
+          nearestDistance = d;
+          nearestItem = item;
+        }
+      }
+      // 黑毛/深发（L* >= 17）与纯黑眼睛/描边（L* < 14）硬分色，防止狗眼被深炭灰毛吞并成单一黑灰
+      const separatesBlackEyeFromDarkFur =
+        ((color.lab[0] < 14 && nearestItem.lab[0] >= 17 && nearestItem.lab[0] <= 44) ||
+          (nearestItem.lab[0] < 14 && color.lab[0] >= 17 && color.lab[0] <= 44)) &&
+        Math.abs(color.lab[0] - nearestItem.lab[0]) >= 8;
+      const effectiveThreshold = separatesBlackEyeFromDarkFur ? Math.min(threshold, 4.5) : threshold;
+      if (nearestDistance < effectiveThreshold) return false;
     }
     selected.push(color);
     selectedIds.add(color.id);
@@ -2579,6 +2993,9 @@ function isFeatureColor(
   if (chroma > 70 && shareOfLargest > 0.002) return true;
   if (chroma > 52 && shareOfLargest > 0.006) return true;
   if (lightness < 36 && shareOfLargest > 0.003) return true;
+  // 保护眼白高光、粉红舌/鼻/唇色与暖金小饰品获得候选色席位
+  if (color.lab[0] > 94 && chroma < 14 && shareOfLargest > 0.0008) return true;
+  if (color.lab[1] > 18 && shareOfLargest > 0.0012) return true;
   return false;
 }
 
@@ -2639,7 +3056,10 @@ function chooseCellColor(
     }
     return color;
   };
-  // 保线优先级：深色线条中位数 > 珊瑚粉红润唇/腮红 > 多数投票主色
+  // 保线优先级：眼白高光点 > 深色线条中位数 > 珊瑚粉红润唇/红舌 > 多数投票主色
+  if (cell.highlightOverrideRgb) {
+    return pickNearest(cell.highlightOverrideRgb).id;
+  }
   if (cell.lineOverrideRgb) {
     return pickNearest(cell.lineOverrideRgb).id;
   }
@@ -2670,6 +3090,7 @@ function reduceSpeckles(
   strength: number,
   candidates: PaletteColor[],
   maxMergeDeltaE?: number,
+  anchorMask?: Uint8Array | null,
 ): Array<string | null> {
   const iterations = Math.max(0, Math.min(4, Math.round(strength)));
   if (iterations === 0) return cells;
@@ -2683,6 +3104,7 @@ function reduceSpeckles(
         const index = y * width + x;
         const colorId = current[index];
         if (!colorId) continue;
+        if (anchorMask && anchorMask[index] === 1) continue;
         const neighbors = neighborColorIds(current, width, height, x, y);
         const sameCount = neighbors.filter((item) => item === colorId).length;
         const majority = majorityColor(neighbors);
@@ -2717,6 +3139,7 @@ function reduceTinyRegions(
   candidates: PaletteColor[],
   maxMergeDeltaE?: number,
   preserveKoreanFeatures = false,
+  anchorMask?: Uint8Array | null,
 ): Array<string | null> {
   const level = Math.max(0, Math.min(4, Math.round(strength)));
   const maxRegionSize = [0, 1, 2, 5, 9][level];
@@ -2771,6 +3194,7 @@ function reduceTinyRegions(
     }
 
     if (region.length > maxRegionSize || borderCounts.size === 0) continue;
+    if (anchorMask && region.some((idx) => anchorMask[idx] === 1)) continue;
     const replacement = [...borderCounts.entries()]
       .sort((a, b) => b[1] - a[1])
       .find(([neighborColorId]) =>
@@ -2849,6 +3273,13 @@ function areSimilarColors(
 
   // 铁律 2：禁止将深色描边（L* < 42）与中间色合并
   if ((from.lab[0] < 42 && to.lab[0] >= 42) || (to.lab[0] < 42 && from.lab[0] >= 42)) {
+    return false;
+  }
+  // 铁律 2b：禁止将纯黑瞳孔/描边（L* < 14）与深灰/深棕毛发（L* >= 17）合并，防止黑狗眼睛被黑毛吞并
+  if (
+    ((from.lab[0] < 14 && to.lab[0] >= 17) || (to.lab[0] < 14 && from.lab[0] >= 17)) &&
+    Math.abs(from.lab[0] - to.lab[0]) >= 8
+  ) {
     return false;
   }
 
