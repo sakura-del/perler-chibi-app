@@ -1616,11 +1616,16 @@ function quantizePixelsToBeads(
     isSmallGrid,
     anchorMask,
   );
-  // Step 3.8：非锚点 4-邻域孤立单颗与 <=2 颗非描边微块收敛（将猫/狗非五官碎点率压低至 <=1.5%，绝不伤五官与黑线）
-  const smoothedSingletons =
+  // Step 3.75：外轮廓黑描边 4-连通闭合加固（彻底消除狗52/猫104外轮廓纯对角散点，提升物理熨烫强度）
+  const reinforcedOutlineCells =
     options.generationStyle === 'realistic'
       ? polishedCells
-      : smoothNonAnchorSingletons(polishedCells, width, height, candidates, anchorMask, 26);
+      : reinforceOuterOutline4Conn(polishedCells, width, height, candidates, anchorMask);
+  // Step 3.8：非锚点 4-邻域孤立单颗与 <=2 颗非描边微块收敛（将非五官孤立单颗压低至 <=1.5%，绝不伤五官与黑线）
+  const smoothedSingletons =
+    options.generationStyle === 'realistic'
+      ? reinforcedOutlineCells
+      : smoothNonAnchorSingletons(reinforcedOutlineCells, width, height, candidates, anchorMask, 34);
   // Step 3.9：清理外轮廓黑边外侧紧邻背景的 1-2 颗抗锯齿白边残留痘（保护主体内部眼睛高光）
   const dehaloedOuterCells =
     options.generationStyle === 'realistic'
@@ -1640,6 +1645,91 @@ function quantizePixelsToBeads(
   const colorsUsed = new Set(finalCells.filter(Boolean)).size;
   const totalBeads = finalCells.filter(Boolean).length;
   return { width, height, cells: finalCells, colorsUsed, totalBeads };
+}
+
+/**
+ * 外轮廓黑描边 4-连通闭合加固：
+ * 当紧邻透明背景的极暗外轮廓豆（L* < 24）在 4-邻域内没有任何同色黑豆、仅靠对角 8-邻域与相邻外轮廓黑豆连接时，
+ * 在共享正交非锚点格补齐 1 颗同色黑描边豆，将“外轮廓散点”转为结实的 4-连通闭合线条。
+ */
+function reinforceOuterOutline4Conn(
+  cells: Array<string | null>,
+  width: number,
+  height: number,
+  candidates: PaletteColor[],
+  anchorMask?: Uint8Array | null,
+): Array<string | null> {
+  const total = width * height;
+  if (total === 0) return cells;
+
+  const colorMap = new Map<string, PaletteColor>();
+  for (const c of candidates) colorMap.set(c.id, c);
+  const lookup = (id: string | null): PaletteColor | undefined =>
+    id ? colorMap.get(id) ?? getColor(id) : undefined;
+
+  const isOutlineDark = (id: string | null): boolean => {
+    const col = lookup(id);
+    return Boolean(col && col.lab[0] < 24);
+  };
+
+  const touchesEmpty4 = (arr: Array<string | null>, x: number, y: number): boolean => {
+    if (x === 0 || y === 0 || x === width - 1 || y === height - 1) return true;
+    const idx = y * width + x;
+    return !arr[idx - 1] || !arr[idx + 1] || !arr[idx - width] || !arr[idx + width];
+  };
+
+  const out = cells.slice();
+  const diags: Array<[number, number]> = [
+    [-1, -1],
+    [1, -1],
+    [-1, 1],
+    [1, 1],
+  ];
+
+  for (let y = 0; y < height; y += 1) {
+    for (let x = 0; x < width; x += 1) {
+      const idx = y * width + x;
+      const cid = out[idx];
+      if (!cid || !isOutlineDark(cid) || !touchesEmpty4(out, x, y)) continue;
+
+      const hasSame4 =
+        (x > 0 && out[idx - 1] === cid) ||
+        (x < width - 1 && out[idx + 1] === cid) ||
+        (y > 0 && out[idx - width] === cid) ||
+        (y < height - 1 && out[idx + width] === cid);
+      if (hasSame4) continue;
+
+      for (const [dx, dy] of diags) {
+        const nx = x + dx;
+        const ny = y + dy;
+        if (nx < 0 || ny < 0 || nx >= width || ny >= height) continue;
+        const nIdx = ny * width + nx;
+        if (out[nIdx] !== cid) continue;
+
+        const c1Idx = y * width + nx;
+        const c2Idx = ny * width + x;
+        const c1Blocked = Boolean(anchorMask && anchorMask[c1Idx] === 1);
+        const c2Blocked = Boolean(anchorMask && anchorMask[c2Idx] === 1);
+
+        // 优先把内侧非空非锚点格补成同色黑线（不外扩主体尺寸）；若均为外部空位则择一补齐保证 4-连通
+        let fillTarget = -1;
+        if (out[c1Idx] && !c1Blocked) {
+          fillTarget = c1Idx;
+        } else if (out[c2Idx] && !c2Blocked) {
+          fillTarget = c2Idx;
+        } else if (!out[c1Idx] && !c1Blocked) {
+          fillTarget = c1Idx;
+        } else if (!out[c2Idx] && !c2Blocked) {
+          fillTarget = c2Idx;
+        }
+        if (fillTarget !== -1) {
+          out[fillTarget] = cid;
+          break;
+        }
+      }
+    }
+  }
+  return out;
 }
 
 /**
@@ -1903,13 +1993,30 @@ function smoothNonAnchorSingletons(
         const bestCol = lookup(bestId);
         if (!bestCol) continue;
 
-        // 严禁把纯黑瞳孔合并给高明度浅色；允许合并给同色系/邻近色或被 3+ 邻豆包围的过渡碎豆
+        // 严禁把纯黑瞳孔合并给高明度浅色；其余非锚点 4-孤立单豆优先并入众数或色差最近的 4-邻豆
         if (selfCol.lab[0] < 16 && bestCol.lab[0] > 48 && same8 >= 1) continue;
         const dist = deltaE2000(selfCol.lab, bestCol.lab);
         const stronglySurrounded = bestCnt >= 3 || (adj4.length >= 2 && bestCnt === adj4.length);
         if (stronglySurrounded || (bestCnt >= 2 && dist <= maxDeltaE)) {
           next[idx] = bestId;
           changed = true;
+        } else if (adj4.length >= 2 && selfCol.lab[0] >= 24) {
+          // 4-邻域多色夹缝中的非锚点、非高光单豆：吸附到 4-邻域中色差最小的邻豆，彻底压低孤立单颗率
+          let closestId: string | null = null;
+          let closestDist = Number.POSITIVE_INFINITY;
+          for (const nid of adj4) {
+            const nc = lookup(nid);
+            if (!nc) continue;
+            const d = deltaE2000(selfCol.lab, nc.lab);
+            if (d < closestDist) {
+              closestDist = d;
+              closestId = nid;
+            }
+          }
+          if (closestId && closestDist <= maxDeltaE) {
+            next[idx] = closestId;
+            changed = true;
+          }
         }
       }
     }
@@ -1917,7 +2024,7 @@ function smoothNonAnchorSingletons(
     if (!changed) break;
   }
 
-  // Pass 2：将面积 <= 2 颗、非锚点且非黑描边的内部零散小块并入相邻主色
+  // Pass 2：将面积 <= 2 颗、非锚点、非眼高光且非黑描边的内部零散小块并入相邻主色
   const total = width * height;
   const visited = new Uint8Array(total);
   const next = curr.slice();
@@ -1941,6 +2048,8 @@ function smoothNonAnchorSingletons(
     const queue = [start];
     visited[start] = 1;
     let hasAnchor = false;
+    let touchesDarkEye = false;
+    let touchesEmpty = false;
     const borderCounts = new Map<string, number>();
 
     for (let head = 0; head < queue.length; head += 1) {
@@ -1952,10 +2061,16 @@ function smoothNonAnchorSingletons(
       for (let d = 0; d < 4; d += 1) {
         const nx = cx + dirs[d][0];
         const ny = cy + dirs[d][1];
-        if (nx < 0 || ny < 0 || nx >= width || ny >= height) continue;
+        if (nx < 0 || ny < 0 || nx >= width || ny >= height) {
+          touchesEmpty = true;
+          continue;
+        }
         const ni = ny * width + nx;
         const nid = curr[ni];
-        if (!nid) continue;
+        if (!nid) {
+          touchesEmpty = true;
+          continue;
+        }
         if (nid === cid) {
           if (!visited[ni]) {
             visited[ni] = 1;
@@ -1963,12 +2078,24 @@ function smoothNonAnchorSingletons(
           }
         } else {
           borderCounts.set(nid, (borderCounts.get(nid) ?? 0) + 1);
+          const nc = lookup(nid);
+          if (nc && nc.lab[0] < 36) touchesDarkEye = true;
         }
       }
     }
 
-    if (hasAnchor || region.length > 2 || borderCounts.size === 0) continue;
-    const sorted = [...borderCounts.entries()].sort((a, b) => b[1] - a[1]);
+    // 保护内部眼睛白高光（紧邻深色眼眶且不贴外部背景的 1-2 颗亮白豆）
+    const isProtectedEyeSpec =
+      !touchesEmpty && touchesDarkEye && selfCol.lab[0] > 84 && colorChroma(selfCol.rgb) < 20;
+    if (hasAnchor || isProtectedEyeSpec || region.length > 2 || borderCounts.size === 0) continue;
+    const sorted = [...borderCounts.entries()].sort((a, b) => {
+      if (b[1] !== a[1]) return b[1] - a[1];
+      const ca = lookup(a[0]);
+      const cb = lookup(b[0]);
+      const da = ca ? deltaE2000(selfCol.lab, ca.lab) : 999;
+      const db = cb ? deltaE2000(selfCol.lab, cb.lab) : 999;
+      return da - db;
+    });
     const bestId = sorted[0][0];
     const bestCol = lookup(bestId);
     if (!bestCol) continue;
@@ -2175,6 +2302,10 @@ export function thinLShapedDarkLineCorners(
     for (let x = 1; x < width - 1; x += 1) {
       const idx = y * width + x;
       if (!isDarkAt(idx)) continue;
+      // 严禁削剪贴近透明背景的最外圈轮廓线（保持外描边 4-连通闭合，杜绝外轮廓散点）
+      if (!out[idx - 1] || !out[idx + 1] || !out[idx - width] || !out[idx + width]) {
+        continue;
+      }
 
       for (const [dx, dy] of corners) {
         const ortho1 = y * width + (x + dx);
@@ -2821,6 +2952,54 @@ function nearestPortraitSafeColor(
   return best;
 }
 
+function labHueDiffDeg(labA: [number, number, number], labB: [number, number, number]): number {
+  const hA = Math.atan2(labA[2], labA[1]) * (180 / Math.PI);
+  const hB = Math.atan2(labB[2], labB[1]) * (180 / Math.PI);
+  const diff = Math.abs(hA - hB) % 360;
+  return diff > 180 ? 360 - diff : diff;
+}
+
+/**
+ * 色相保真最近邻匹配：
+ * 在 CIELAB ΔE2000 基础上对跨色相跳变与“有彩度发色掉入无彩灰/暗酒红跳成艳红”施加惩罚，
+ * 防止暖棕发变深灰、深酒红发变艳红、浅蓝发变灰白。
+ */
+function huePreservingNearestColor(
+  rgb: [number, number, number],
+  candidates: PaletteColor[],
+): PaletteColor {
+  const targetLab = rgbToLab(rgb);
+  const targetC = Math.hypot(targetLab[1], targetLab[2]);
+  let best = candidates[0];
+  let bestScore = Number.POSITIVE_INFINITY;
+  for (let i = 0; i < candidates.length; i += 1) {
+    const cand = candidates[i];
+    let score = deltaE2000(targetLab, cand.lab);
+    const candC = Math.hypot(cand.lab[1], cand.lab[2]);
+
+    // 1. 仅对真正高彩度发色/毛色（C* >= 18，如暖棕/酒红/水蓝）防止掉进无彩灰黑豆，绝不干扰狸花灰毛与黑狗炭灰
+    if (targetC >= 18 && candC < 6.0) {
+      score += (targetC - candC) * 0.42;
+    }
+    // 2. 防止大跨度跨色系色相偏移（> 28°），避免暖棕发变灰绿或水蓝发偏紫
+    if (targetC >= 18 && candC >= 15) {
+      const hueDiff = labHueDiffDeg(targetLab, cand.lab);
+      if (hueDiff > 28) {
+        score += (hueDiff - 28) * 0.18;
+      }
+    }
+    // 3. 防止暗酒红/深棕红发（L* < 44）跳到高饱和艳红/荧光粉
+    if (targetLab[0] < 44 && targetC >= 16 && targetC < 44 && candC > targetC + 16) {
+      score += (candC - targetC - 16) * 0.42;
+    }
+    if (score < bestScore) {
+      bestScore = score;
+      best = cand;
+    }
+  }
+  return best;
+}
+
 function rankPaletteColors(
   sampledCells: SampledCell[],
   options: ConvertOptions,
@@ -2839,7 +3018,7 @@ function rankPaletteColors(
     if (!color) {
       color = isRealistic
         ? nearestPortraitSafeColor(rgb, activePalette)
-        : nearestPaletteColor(rgb, activePalette);
+        : huePreservingNearestColor(rgb, activePalette);
       rgbCache.set(key, color);
     }
     const bucket = counts.get(color.id) ?? { color, count: 0 };
@@ -2867,11 +3046,13 @@ function rankPaletteColors(
       const chroma = colorChroma(entry.color.rgb);
       const share = total > 0 ? entry.count / total : 0;
       const lightness = luminance(entry.color.rgb);
-      const lipBoost = isKorean && entry.color.lab[1] > 16 ? 2.6 : 1;
-      const accentBoost = chroma > 48 ? 2.25 : chroma > 28 ? 1.4 : 1;
-      const minorityAccentBoost = chroma > 58 && share < 0.018 ? 2.45 : 1;
-      const darkLineBoost = entry.color.lab[0] < 42 || lightness < 48 ? 1.65 : 1;
-      const lightNeutralPenalty = lightness > 210 && chroma < 22 ? 0.82 : 1;
+      const lipBoost = isKorean && entry.color.lab[1] > 16 ? 2.2 : 1;
+      // 收敛暗红/高彩度过度加权，防止边缘少量艳红点抢走大面积暗酒红/暖棕发的主色席位
+      const accentBoost =
+        chroma > 62 && lightness > 65 ? 1.65 : chroma > 42 && lightness > 55 ? 1.25 : 1;
+      const minorityAccentBoost = chroma > 64 && lightness > 70 && share < 0.018 ? 1.65 : 1;
+      const darkLineBoost = entry.color.lab[0] < 42 || lightness < 48 ? 1.55 : 1;
+      const lightNeutralPenalty = lightness > 210 && chroma < 22 ? 0.85 : 1;
       return {
         ...entry,
         score: entry.count * accentBoost * minorityAccentBoost * darkLineBoost * lipBoost * lightNeutralPenalty,
@@ -2924,7 +3105,18 @@ function selectCandidateColors(
         ((color.lab[0] < 14 && nearestItem.lab[0] >= 17 && nearestItem.lab[0] <= 44) ||
           (nearestItem.lab[0] < 14 && color.lab[0] >= 17 && color.lab[0] <= 44)) &&
         Math.abs(color.lab[0] - nearestItem.lab[0]) >= 8;
-      const effectiveThreshold = separatesBlackEyeFromDarkFur ? Math.min(threshold, 4.5) : threshold;
+      // 保护暖棕/酒红/蓝发等真正高彩度主色（C* >= 20）不被无彩灰黑豆挤出，同时不把中性灰毛拆成蓝/绿杂色
+      const cA = Math.hypot(color.lab[1], color.lab[2]);
+      const cB = Math.hypot(nearestItem.lab[1], nearestItem.lab[2]);
+      const separatesChromaticFromGray =
+        (cA >= 20 && cB < 5.5) ||
+        (cB >= 20 && cA < 5.5) ||
+        (cA >= 20 && cB >= 20 && labHueDiffDeg(color.lab, nearestItem.lab) >= 30);
+      const effectiveThreshold = separatesBlackEyeFromDarkFur
+        ? Math.min(threshold, 4.5)
+        : separatesChromaticFromGray
+          ? Math.min(threshold, 6.0)
+          : threshold;
       if (nearestDistance < effectiveThreshold) return false;
     }
     selected.push(color);
@@ -2948,7 +3140,7 @@ function selectCandidateColors(
 
   const sortedByCount = [...ranked].sort((a, b) => b.count - a.count);
   sortedByCount.forEach((entry) => {
-    if (selected.length < Math.ceil(maxColors * 0.28)) add(entry.color);
+    if (selected.length < Math.ceil(maxColors * 0.42)) add(entry.color);
   });
 
   const protectedFeatureSlots = Math.max(2, Math.ceil(maxColors * (profile.useAverageFallback ? 0.28 : 0.22)));
@@ -3051,7 +3243,7 @@ function chooseCellColor(
     const key = (rgb[0] << 16) | (rgb[1] << 8) | rgb[2];
     let color = rgbCache.get(key);
     if (!color) {
-      color = nearestPaletteColor(rgb, candidates);
+      color = huePreservingNearestColor(rgb, candidates);
       rgbCache.set(key, color);
     }
     return color;
@@ -3080,7 +3272,7 @@ function chooseCellColor(
   if (primaryShare >= profile.dominanceThreshold || !profile.useAverageFallback || !cell.average) {
     return primary.color.id;
   }
-  return nearestPaletteColor(cell.average, candidates).id;
+  return huePreservingNearestColor(cell.average, candidates).id;
 }
 
 function reduceSpeckles(

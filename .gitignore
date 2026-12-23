@@ -9,9 +9,10 @@
 *.db-shm
 xianyu_cards_*.txt
 
-# 本地语义抠图 ONNX 模型与缓存
+# 本地语义抠图 ONNX 模型与 24h 重绘幂等缓存
 backend/.bg_cache/
 backend/.bg_models/
+backend/.redraw_cache/
 
 # Python 虚拟环境与缓存
 .venv/

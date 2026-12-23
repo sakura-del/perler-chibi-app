@@ -28,6 +28,7 @@ import {
 
 const CARD_STORAGE_KEY = 'pd_card_code';
 const LAST_AI_SCENE_KEY = 'pd_last_ai_scene';
+const PENDING_JOB_STORAGE_KEY = 'pd_pending_redraw_job';
 
 type BoardSize = 52 | 78 | 104 | 156 | 208;
 type SubjectType = 'auto' | 'pet' | 'couple';
@@ -45,7 +46,7 @@ type DifficultyOption = {
 };
 
 const BOARD_OPTIONS: BoardOption[] = [
-  { size: 52, label: '52×52', desc: '约13.5cm · 单板挂件' },
+  { size: 52, label: '52×52', desc: '约13.5cm · 小挂件(细节有限)' },
   { size: 78, label: '78×78', desc: '约20cm · 推荐省半豆' },
   { size: 104, label: '104×104', desc: '约27cm · 四拼标准' },
   { size: 156, label: '156×156', desc: '约40cm · 九拼大图' },
@@ -170,11 +171,13 @@ export default function App() {
   const cardInputRef = useRef<HTMLInputElement | null>(null);
   // 记录用户在未选图时点击的场景意图，选图完成后自动续接执行
   const pendingSceneRef = useRef<SceneMode | null>(null);
+  // 记录当前已经收到结果的 AI 重绘签名，用于区分“断网重试(免费走24h缓存)”与“满意后再抽1次(强制重绘)”
+  const lastCompletedAiSigRef = useRef<string | null>(null);
   // 内存缓存后端语义抠图 RGBA 结果，确保切换镂空开关 0ms 瞬时响应
   const bgCutoutCacheRef = useRef<Map<string, HTMLImageElement>>(new Map());
   const bgReqSeqRef = useRef(0);
 
-  // 初始化：静默刷新卡密剩余额度 + 从 IndexedDB 恢复上次 AI 底图
+  // 初始化：静默刷新卡密剩余额度 + 从 IndexedDB 恢复上次 AI 底图 + 自动找回中断未收到的重绘成品
   useEffect(() => {
     let cancelled = false;
 
@@ -199,6 +202,73 @@ export default function App() {
             if (!cancelled) {
               setBoundCard(data.code);
               setCreditsLeft(data.credits_left);
+            }
+            // 若上次在生成末尾意外切屏/断网，自动按 client_request_id 向服务端 0 扣次找回已完成底图
+            const pendingRaw = (() => {
+              try {
+                return localStorage.getItem(PENDING_JOB_STORAGE_KEY);
+              } catch {
+                return null;
+              }
+            })();
+            if (pendingRaw && !cancelled) {
+              try {
+                const pending = JSON.parse(pendingRaw) as {
+                  requestId?: string;
+                  cardCode?: string;
+                  targetScene?: 'korean' | 'chibi';
+                  createdAt?: number;
+                };
+                const within24h =
+                  typeof pending.createdAt === 'number' &&
+                  Date.now() - pending.createdAt < 24 * 3600 * 1000;
+                if (
+                  within24h &&
+                  pending.requestId &&
+                  pending.cardCode === data.code
+                ) {
+                  const jobResp = await fetch(
+                    `/api/redraw-job/${encodeURIComponent(pending.requestId)}?card_code=${encodeURIComponent(data.code)}`,
+                  );
+                  if (jobResp.ok) {
+                    const jobData = (await jobResp.json()) as {
+                      found?: boolean;
+                      image_base64?: string;
+                      credits_left?: number;
+                      style?: string;
+                    };
+                    if (jobData.found && jobData.image_base64 && !cancelled) {
+                      await saveAiImageCache(jobData.image_base64);
+                      setCachedAiDataUrl(jobData.image_base64);
+                      const recoveredImg = await loadImageFromSrc(jobData.image_base64);
+                      const recoveredScene: 'korean' | 'chibi' =
+                        jobData.style === 'portrait' || pending.targetScene === 'korean'
+                          ? 'korean'
+                          : 'chibi';
+                      setSceneMode(recoveredScene);
+                      setRemoveBackground(true);
+                      setMaxColors(24);
+                      setEnableDithering(false);
+                      setActiveImageEl(recoveredImg);
+                      setPreviewView('chart');
+                      if (typeof jobData.credits_left === 'number') {
+                        setCreditsLeft(jobData.credits_left);
+                      }
+                      setStatusMsg({
+                        type: 'success',
+                        text: '已自动找回上次意外中断时完成的 AI 底图（本次未额外扣次）',
+                      });
+                    }
+                  }
+                }
+                localStorage.removeItem(PENDING_JOB_STORAGE_KEY);
+              } catch {
+                try {
+                  localStorage.removeItem(PENDING_JOB_STORAGE_KEY);
+                } catch {
+                  // 忽略存储异常
+                }
+              }
             }
           } else if (resp.status === 404 && !cancelled) {
             try {
@@ -524,27 +594,52 @@ export default function App() {
   ) {
     if (isAiLoading) return;
     const styleToSend = targetScene === 'korean' ? 'portrait' : 'chibi';
+    const effectiveTargetSize: BoardSize =
+      targetScene === 'korean'
+        ? boardSize < 78 || (subjectType === 'couple' && boardSize < 104)
+          ? 104
+          : boardSize
+        : subjectType === 'couple' && boardSize < 104
+          ? 104
+          : boardSize;
+    const sizeBucket = effectiveTargetSize <= 64 ? '52' : 'full';
+    const redrawSig = `${cardCodeToUse}|${fileToSend.name}:${fileToSend.size}:${fileToSend.lastModified}|${styleToSend}|${sizeBucket}|${subjectType}`;
+    // 只有当前页面已经展示过该图同参数的成功结果，再次点击才走强制重抽；意外断网重试则复用 24h 幂等缓存免扣次
+    const forceRedraw = lastCompletedAiSigRef.current === redrawSig;
+    const clientRequestId =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : `req_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+
+    try {
+      localStorage.setItem(
+        PENDING_JOB_STORAGE_KEY,
+        JSON.stringify({
+          requestId: clientRequestId,
+          cardCode: cardCodeToUse,
+          targetScene,
+          createdAt: Date.now(),
+        }),
+      );
+    } catch {
+      // 隐私模式降级
+    }
+
     setAiLoadingScene(targetScene);
     setStatusMsg({
       type: 'info',
-      text: `正在绘制${SCENE_LABELS[targetScene]}底图，预计需 10~25 秒，请勿关闭页面...`,
+      text: `正在绘制${SCENE_LABELS[targetScene]}底图，预计需 10~25 秒。生成中请勿关闭页面，若意外断连将自动退次或下次打开找回...`,
     });
 
     try {
       const compressedBlob = await compressImageForUpload(fileToSend, 1024);
       const formData = new FormData();
       formData.append('card_code', cardCodeToUse);
-      const effectiveTargetSize: BoardSize =
-        targetScene === 'korean'
-          ? boardSize < 78 || (subjectType === 'couple' && boardSize < 104)
-            ? 104
-            : boardSize
-          : subjectType === 'couple' && boardSize < 104
-            ? 104
-            : boardSize;
       formData.append('style', styleToSend);
       formData.append('target_size', String(effectiveTargetSize));
       formData.append('subject_type', subjectType);
+      formData.append('client_request_id', clientRequestId);
+      formData.append('force_redraw', forceRedraw ? 'true' : 'false');
       formData.append('file', compressedBlob, 'upload.jpg');
 
       const resp = await fetch('/api/chibi-redraw', {
@@ -553,9 +648,16 @@ export default function App() {
       });
       const payload = (await resp.json()) as {
         credits_left?: number;
+        cached?: boolean;
         image_base64?: string;
         detail?: string;
       };
+
+      try {
+        localStorage.removeItem(PENDING_JOB_STORAGE_KEY);
+      } catch {
+        // 忽略存储异常
+      }
 
       if (!resp.ok || !payload.image_base64) {
         if (resp.status === 402) {
@@ -572,6 +674,7 @@ export default function App() {
         setCreditsLeft(payload.credits_left);
       }
 
+      lastCompletedAiSigRef.current = redrawSig;
       await saveAiImageCache(payload.image_base64);
       setCachedAiDataUrl(payload.image_base64);
       try {
@@ -591,18 +694,20 @@ export default function App() {
         return prev > 104 ? 78 : prev;
       });
       setRemoveBackground(true);
-      setMaxColors(targetScene === 'korean' ? 24 : 24);
+      setMaxColors(24);
       setEnableDithering(false);
       setActiveImageEl(aiImg);
       setPreviewView('chart');
       setStatusMsg({
         type: 'success',
-        text: `${SCENE_LABELS[targetScene]}底图已缓存！下方切换 78/104 尺寸与五大品牌色卡全免费；不满意当前花色或角度也可随时再抽 1 次`,
+        text: payload.cached
+          ? '已复用 24 小时内同图 AI 底图（本次未额外扣次）；如需换角度可再次点击重抽 1 次'
+          : `${SCENE_LABELS[targetScene]}底图已缓存！下方切换 78/104 尺寸与五大品牌色卡全免费；不满意当前花色或角度也可随时再抽 1 次`,
       });
     } catch {
       setStatusMsg({
         type: 'error',
-        text: '网络请求超时或连接失败，请检查网络后重试',
+        text: '网络连接中断或超时，系统已自动退次或暂存结果；请刷新页面查看或免费重试',
       });
     } finally {
       setAiLoadingScene(null);
@@ -617,6 +722,8 @@ export default function App() {
       setMaxColors(24);
       setEnableDithering(true);
     } else {
+      // 动漫/表情包直转默认 104×104，避免 78 格下角色脸部像素偏小
+      setBoardSize(104);
       setRemoveBackground(true);
       setMaxColors(24);
       setEnableDithering(false);
@@ -1179,11 +1286,15 @@ export default function App() {
               disabled={isAiLoading}
             >
               <div className="scene-card-top">
-                <span className="scene-title">🎨 动漫 / 表情包 1:1 直转</span>
+                <span className="scene-title">🎨 动漫 / 表情包 1:1 直转（附赠）</span>
                 <span className="scene-badge local">免扣次无限转</span>
               </div>
-              <span className="scene-sub">二次元头像、三丽鸥、表情包梗图锐利还原 + 自动镂空省豆</span>
+              <span className="scene-sub">纯原图直转（默认104格）· 适合简洁头像与梗图</span>
             </button>
+          </div>
+
+          <div className="ai-safe-notice" data-testid="ai-safe-notice">
+            🛡️ 生成中请勿关闭页面；如遇断网/意外中断将自动退次或 24h 内免费找回，异常亦可联系客服补次
           </div>
 
           <button

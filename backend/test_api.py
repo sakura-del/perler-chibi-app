@@ -27,9 +27,10 @@ def _make_exif_rotated_jpeg() -> bytes:
 
 @pytest.fixture()
 def isolated_env(tmp_path, monkeypatch):
-    """为每个测试用例隔离独立的 SQLite 数据库并启用 mock 模式"""
+    """为每个测试用例隔离独立的 SQLite 数据库与 24h 重绘缓存目录并启用 mock 模式"""
     db_file = tmp_path / "test_cards.db"
     monkeypatch.setattr(backend_app, "DB_PATH", str(db_file))
+    monkeypatch.setattr(backend_app, "REDRAW_CACHE_DIR", tmp_path / "redraw_cache")
     monkeypatch.setenv("IMAGE_PROVIDER", "mock")
     backend_app.init_db()
     return db_file, tmp_path
@@ -117,7 +118,7 @@ def test_redraw_credit_deduction_rollback_and_exhaustion(isolated_env, monkeypat
 
         r_fail = client.post(
             "/api/chibi-redraw",
-            data={"card_code": code},
+            data={"card_code": code, "force_redraw": "true"},
             files={"file": ("portrait.jpg", jpeg_bytes, "image/jpeg")},
         )
         assert r_fail.status_code == 502
@@ -127,23 +128,24 @@ def test_redraw_credit_deduction_rollback_and_exhaustion(isolated_env, monkeypat
         assert r_check.status_code == 200
         assert r_check.json()["credits_left"] == 1
 
-        # 4. 恢复 MockProvider，耗尽最后 1 次额度
+        # 4. 恢复 MockProvider，强制重抽耗尽最后 1 次额度
         monkeypatch.undo()
         monkeypatch.setattr(backend_app, "DB_PATH", str(isolated_env[0]))
+        monkeypatch.setattr(backend_app, "REDRAW_CACHE_DIR", tmp_path / "redraw_cache")
         monkeypatch.setenv("IMAGE_PROVIDER", "mock")
 
         r2 = client.post(
             "/api/chibi-redraw",
-            data={"card_code": code},
+            data={"card_code": code, "force_redraw": "true"},
             files={"file": ("portrait.jpg", jpeg_bytes, "image/jpeg")},
         )
         assert r2.status_code == 200
         assert r2.json()["credits_left"] == 0
 
-        # 5. 额度为 0 后再次请求，应返回 402
+        # 5. 额度为 0 后对新请求强制重抽，应返回 402
         r_empty = client.post(
             "/api/chibi-redraw",
-            data={"card_code": code},
+            data={"card_code": code, "force_redraw": "true"},
             files={"file": ("portrait.jpg", jpeg_bytes, "image/jpeg")},
         )
         assert r_empty.status_code == 402
@@ -404,6 +406,161 @@ def test_remove_bg_preserves_native_rgba_alpha(isolated_env, monkeypatch, tmp_pa
         assert out_rgba.shape == (100, 100, 4)
         assert np.array_equal(out_rgba[:, :, 3], expected_alpha)
         assert client.get(f"/api/card/{code}").json()["credits_left"] == 2
+
+
+def test_redraw_24h_cache_and_job_recovery(isolated_env, monkeypatch):
+    """验证 24 小时同图幂等缓存零扣次复用、client_request_id 断网自动找回，以及 force_redraw 正常扣次"""
+    _, tmp_path = isolated_env
+    out_file = gen_cards.generate_batch(count=1, credits=2, out_dir=str(tmp_path))
+    code = open(out_file, "r", encoding="utf-8").readline().strip()
+    jpeg_bytes = _make_exif_rotated_jpeg()
+
+    provider_calls = 0
+    real_mock = backend_app.MockImageProvider()
+
+    class CountingProvider(backend_app.ImageEditProvider):
+        async def to_chibi_png(
+            self,
+            png_bytes: bytes,
+            style: str = "chibi",
+            target_size: int = 104,
+            subject_type: str = "auto",
+        ) -> bytes:
+            nonlocal provider_calls
+            provider_calls += 1
+            return await real_mock.to_chibi_png(
+                png_bytes, style=style, target_size=target_size, subject_type=subject_type
+            )
+
+    monkeypatch.setattr(
+        backend_app, "get_active_provider", lambda: ("mock", CountingProvider())
+    )
+
+    with TestClient(backend_app.app) as client:
+        # 1. 首次调用：正常扣 1 次，模型调用 1 次
+        r1 = client.post(
+            "/api/chibi-redraw",
+            data={"card_code": code, "client_request_id": "req-recover-001"},
+            files={"file": ("portrait.jpg", jpeg_bytes, "image/jpeg")},
+        )
+        assert r1.status_code == 200
+        b1 = r1.json()
+        assert b1["credits_left"] == 1
+        assert b1["cached"] is False
+        assert provider_calls == 1
+
+        # 2. 同图未传 force_redraw 重试：命中 24h 缓存，0 扣次且不再调用上游模型
+        r2 = client.post(
+            "/api/chibi-redraw",
+            data={"card_code": code},
+            files={"file": ("portrait.jpg", jpeg_bytes, "image/jpeg")},
+        )
+        assert r2.status_code == 200
+        b2 = r2.json()
+        assert b2["credits_left"] == 1
+        assert b2["cached"] is True
+        assert b2["image_base64"] == b1["image_base64"]
+        assert provider_calls == 1
+
+        # 3. 模拟切屏/断网刷新通过 GET /api/redraw-job/{request_id} 免费找回成品
+        r_job = client.get(f"/api/redraw-job/req-recover-001?card_code={code}")
+        assert r_job.status_code == 200
+        jb = r_job.json()
+        assert jb["found"] is True
+        assert jb["credits_left"] == 1
+        assert jb["image_base64"] == b1["image_base64"]
+
+        # 4. 显式 force_redraw=true 再抽 1 次：正常扣 1 次并调用上游模型
+        r3 = client.post(
+            "/api/chibi-redraw",
+            data={"card_code": code, "force_redraw": "true"},
+            files={"file": ("portrait.jpg", jpeg_bytes, "image/jpeg")},
+        )
+        assert r3.status_code == 200
+        assert r3.json()["credits_left"] == 0
+        assert r3.json()["cached"] is False
+        assert provider_calls == 2
+
+
+def test_real_tcp_client_disconnect_cancels_and_refunds(isolated_env, monkeypatch):
+    """启动真实 uvicorn 服务模拟买家请求 0.4s 后强制断开 TCP 连接，验证上游任务立即取消且自动退还卡密次数"""
+    import asyncio
+    import socket
+    import threading
+    import time
+    import httpx
+    import uvicorn
+
+    _, tmp_path = isolated_env
+    out_file = gen_cards.generate_batch(count=1, credits=2, out_dir=str(tmp_path))
+    code = open(out_file, "r", encoding="utf-8").readline().strip()
+    jpeg_bytes = _make_exif_rotated_jpeg()
+
+    started = threading.Event()
+    cancelled = threading.Event()
+    finished = threading.Event()
+
+    class SlowProvider(backend_app.ImageEditProvider):
+        async def to_chibi_png(
+            self,
+            png_bytes: bytes,
+            style: str = "chibi",
+            target_size: int = 104,
+            subject_type: str = "auto",
+        ) -> bytes:
+            started.set()
+            try:
+                await asyncio.sleep(6.0)
+                finished.set()
+                return png_bytes
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+
+    monkeypatch.setattr(
+        backend_app, "get_active_provider", lambda: ("mock", SlowProvider())
+    )
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+
+    config = uvicorn.Config(
+        backend_app.app, host="127.0.0.1", port=port, log_level="error"
+    )
+    server = uvicorn.Server(config)
+    server_thread = threading.Thread(target=server.run, daemon=True)
+    server_thread.start()
+
+    try:
+        for _ in range(50):
+            if server.started:
+                break
+            time.sleep(0.05)
+        assert server.started, "测试 uvicorn 服务未能在超时内启动"
+
+        # 客户端发请求后 0.45s 主动超时断开 TCP（复现 curl/浏览器中途断开）
+        with pytest.raises(httpx.ReadTimeout):
+            httpx.post(
+                f"http://127.0.0.1:{port}/api/chibi-redraw",
+                data={"card_code": code, "style": "chibi"},
+                files={"file": ("portrait.jpg", jpeg_bytes, "image/jpeg")},
+                timeout=httpx.Timeout(connect=5.0, read=0.45, write=5.0, pool=5.0),
+            )
+
+        assert started.is_set(), "慢速上游模型调用未触发"
+        assert cancelled.wait(timeout=2.5), "客户端断开后后端未及时取消正在运行的 AI 任务"
+        assert not finished.is_set(), "已断开的请求不应继续跑完模型"
+
+        # 稍等退次事务提交后查询卡密余额，必须保持为 2 次（未被白扣）
+        time.sleep(0.2)
+        check_resp = httpx.get(f"http://127.0.0.1:{port}/api/card/{code}", timeout=5.0)
+        assert check_resp.status_code == 200
+        assert check_resp.json()["credits_left"] == 2
+    finally:
+        server.should_exit = True
+        server_thread.join(timeout=5.0)
+
 
 
 
